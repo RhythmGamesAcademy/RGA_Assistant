@@ -361,9 +361,17 @@ class TodoTodoClient:
             payload["userId"] = self.assistant_user_id
         await self._request("POST", f"/todos/{todo_id}/memos", payload)
 
-    async def list_todos(self) -> Any:
-        """Fetch the list payload (todos included) from the API."""
-        return await self._request("GET", "")
+    async def list_todos(self, remind_as_of: str | None = None) -> Any:
+        """Fetch the list payload (todos included) from the API.
+
+        When ``remind_as_of`` (YYYY-MM-DD, JST) is given, the API filters to
+        non-done todos whose JST deadline is ``remind_as_of + 1 day`` or before
+        ``remind_as_of`` (tomorrow/overdue). ``users`` remain unfiltered.
+        """
+        path = ""
+        if remind_as_of is not None:
+            path = f"?remind_as_of={remind_as_of}"
+        return await self._request("GET", path)
 
     async def _request(
         self,
@@ -873,7 +881,7 @@ class TodoReminderScheduler:
     New-todo detection prefers webhook delivery at ``/webhook/todotodo``.
     When the webhook is not configured, this scheduler falls back to polling
     the TodoTodo list every ``TODO_NEW_TODO_POLL_SECONDS``.
-    """"""
+    """
 
     def __init__(
         self,
@@ -888,6 +896,7 @@ class TodoReminderScheduler:
         self.database = database
         self._last_sent_date: str | None = None
         self._last_new_todo_poll_at: float = 0.0
+        self._new_todo_poll_seeded: bool = False
 
     def start(self) -> None:
         self.remind_loop.start()
@@ -897,8 +906,24 @@ class TodoReminderScheduler:
         if self.config.todo_remind_channel_id is None:
             return
         now = datetime.now(JST)
+        await self._maybe_send_deadline_digest(now)
+        if self.config.todo_webhook_port is None:
+            await self._maybe_poll_new_todos(now)
+
+    async def _maybe_send_deadline_digest(self, now: datetime) -> None:
+        """Send the daily deadline digest at most once per day."""
+        target = now.replace(
+            hour=self.config.todo_remind_time.hour,
+            minute=self.config.todo_remind_time.minute,
+            second=0,
+            microsecond=0,
+        )
+        today = now.date().isoformat()
+        if self._last_sent_date == today or now < target:
+            return
+
         try:
-            payload = await self.todotodo.list_todos()
+            payload = await self.todotodo.list_todos(remind_as_of=today)
         except TodoTodoError as exc:
             logger.warning(
                 "Could not fetch the TodoTodo list for the reminder; "
@@ -907,23 +932,8 @@ class TodoReminderScheduler:
             )
             return
 
-        await self._maybe_poll_new_todos(payload, now)
-        await self._maybe_send_deadline_digest(payload, now)
-
-    async def _maybe_send_deadline_digest(
-        self, payload: Any, now: datetime
-    ) -> None:
-        """Send the daily deadline digest at most once per day."""
-        target = now.replace(
-            hour=self.config.todo_remind_time.hour,
-            minute=self.config.todo_remind_time.minute,
-            second=0,
-            microsecond=0,
-        )
-        if now < target or self._last_sent_date == now.date().isoformat():
-            return
         items = collect_deadline_reminders(payload, now)
-        self._last_sent_date = now.date().isoformat()
+        self._last_sent_date = today
         if not items:
             return
         embed = build_todo_remind_embed(items)
@@ -935,6 +945,57 @@ class TodoReminderScheduler:
         except discord.HTTPException:
             logger.exception("Failed to send the TodoTodo deadline reminder")
 
+    async def _maybe_poll_new_todos(self, now: datetime) -> None:
+        """Fallback: poll for new todos when webhook receiver is not configured."""
+        if self.config.todo_webhook_port is not None:
+            return
+        current = now.timestamp()
+        if current - self._last_new_todo_poll_at < TODO_NEW_TODO_POLL_SECONDS:
+            return
+        self._last_new_todo_poll_at = current
+
+        try:
+            payload = await self.todotodo.list_todos()
+        except TodoTodoError as exc:
+            logger.warning("Could not poll TodoTodo list for new todos: %s", exc)
+            return
+
+        if not isinstance(payload, dict):
+            return
+        todos = payload.get("todos")
+        if not isinstance(todos, list):
+            return
+        users = payload.get("users")
+        user_map = users if isinstance(users, dict) else {}
+
+        # First poll after startup: seed seen IDs without announcing.
+        seed_only = not getattr(self, "_new_todo_poll_seeded", False)
+        self._new_todo_poll_seeded = True
+
+        for todo in todos:
+            if not isinstance(todo, dict):
+                continue
+            todo_id = str(todo.get("id") or "").strip()
+            if not todo_id:
+                continue
+            claimed = await self.database.claim_new_todos([todo_id])
+            if not claimed:
+                continue
+            if seed_only:
+                continue
+            author_id = str(todo.get("authorId") or "").strip()
+            if author_id and author_id == self.todotodo.assistant_user_id:
+                logger.info("Skipped self-created TodoTodo %s", todo_id)
+                continue
+            if author_id and "author" not in todo:
+                author = user_map.get(author_id)
+                if isinstance(author, dict):
+                    todo["author"] = author
+            embed = build_new_todo_embed(todo)
+            try:
+                await self._send_remind(embed)
+            except discord.HTTPException:
+                logger.exception("Failed to announce new TodoTodo %s", todo_id)
 
 
     async def _handle_todo_webhook(self, request: web.Request) -> web.Response:

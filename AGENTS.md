@@ -206,9 +206,13 @@ fail if run from another directory.
   counts distinct judges. **The list token is in every API URL — never log
   URLs or raw aiohttp exception messages.**
 - TodoTodo deadline reminder (`TodoReminderScheduler`, 60s loop): when
-  `RGA_TODO_REMIND_CHANNEL_ID` is set, each tick GETs the list
-  (`TodoTodoClient.list_todos`) and once a day at `RGA_TODO_REMIND_TIME`
-  (JST) posts the deadline digest embed to that channel. New-todo detection
+  `RGA_TODO_REMIND_CHANNEL_ID` is set, once a day at `RGA_TODO_REMIND_TIME`
+  (JST) it GETs the list with `remind_as_of=<JST today YYYY-MM-DD>`
+  (`TodoTodoClient.list_todos(remind_as_of=...)`) and posts the deadline
+  digest embed to that channel. The TodoTodo API filters to non-done todos
+  whose JST deadline is `remind_as_of + 1 day` or before `remind_as_of`
+  (tomorrow/overdue); `users` remain unfiltered. `collect_deadline_reminders()`
+  remains as a client-side safety filter. New-todo detection
   is webhook-driven: `POST /webhook/todotodo` receives `todo.created`
   events, verifies `X-Todo-Signature-256` (HMAC-SHA256 with
   `RGA_TODO_WEBHOOK_SECRET` when configured), deduplicates via `todo_seen_todos`
