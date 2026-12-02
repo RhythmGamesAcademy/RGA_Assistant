@@ -349,6 +349,7 @@ class TodoTodoClientTests(unittest.IsolatedAsyncioTestCase):
                 "status": "todo",
                 "priority": "medium",
                 "description": "チケット: url",
+                "assigneeIds": ["user-9"],
                 "userId": "user-9",
             },
         )

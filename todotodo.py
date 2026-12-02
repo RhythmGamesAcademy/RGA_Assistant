@@ -322,6 +322,9 @@ class TodoTodoClient:
             "status": "todo",
             "priority": "medium",
             "description": truncate(description, TODO_MAX_DESCRIPTION_LENGTH),
+            "assigneeIds": (
+                [self.assistant_user_id] if self.assistant_user_id is not None else []
+            ),
         }
         if self.assistant_user_id is not None:
             payload["userId"] = self.assistant_user_id
