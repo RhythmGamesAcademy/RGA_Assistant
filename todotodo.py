@@ -408,8 +408,10 @@ class TodoTodoClient:
                                 f"{type(exc).__name__}"
                             ) from exc
                     if response.status < 500:
+                        detail = text[:200].replace("\n", " ") if text else ""
                         raise TodoTodoError(
                             f"TodoTodo API returned HTTP {response.status}."
+                            + (f" body={detail}" if detail else "")
                         )
                     last_error = TodoTodoError(
                         f"TodoTodo API returned HTTP {response.status}."
