@@ -212,6 +212,9 @@ MEETING_LOG_ENV_VARS = (
     "RGA_GEMINI_MODEL",
     "RGA_MEETING_LOG_ROLE_IDS",
     "RGA_MEETING_LOG_WINDOW_HOURS",
+    "RGA_MEETING_LOG_AUTO_SOURCE",
+    "RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID",
+    "RGA_MEETING_LOG_INTERVAL_HOURS",
 )
 
 
@@ -267,8 +270,8 @@ class MeetingLogLoadConfigTests(unittest.TestCase):
             (10, 20),
         )
 
-    def test_meeting_log_window_defaults_to_24_hours(self) -> None:
-        self.assertEqual(self._load().meeting_log_window, timedelta(hours=24))
+    def test_meeting_log_window_defaults_to_72_hours(self) -> None:
+        self.assertEqual(self._load().meeting_log_window, timedelta(hours=72))
 
     def test_meeting_log_window_custom_hours(self) -> None:
         self.assertEqual(
@@ -281,6 +284,45 @@ class MeetingLogLoadConfigTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     self._load(RGA_MEETING_LOG_WINDOW_HOURS=value)
+
+    def test_meeting_log_auto_source_defaults_to_empty(self) -> None:
+        self.assertEqual(self._load().meeting_log_auto_source_channels, ())
+
+    def test_meeting_log_auto_source_parsed_and_deduped(self) -> None:
+        self.assertEqual(
+            self._load(RGA_MEETING_LOG_AUTO_SOURCE="10, 20,10").meeting_log_auto_source_channels,
+            (10, 20),
+        )
+
+    def test_meeting_log_auto_post_channel_defaults_to_none(self) -> None:
+        self.assertIsNone(self._load().meeting_log_auto_post_channel_id)
+
+    def test_meeting_log_auto_post_channel_parsed(self) -> None:
+        self.assertEqual(
+            self._load(RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID=" 555 ").meeting_log_auto_post_channel_id,
+            555,
+        )
+
+    def test_meeting_log_auto_post_channel_rejects_invalid(self) -> None:
+        for value in ("abc", "0", "-1"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._load(RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID=value)
+
+    def test_meeting_log_interval_defaults_to_72_hours(self) -> None:
+        self.assertEqual(self._load().meeting_log_interval, timedelta(hours=72))
+
+    def test_meeting_log_interval_custom_hours(self) -> None:
+        self.assertEqual(
+            self._load(RGA_MEETING_LOG_INTERVAL_HOURS="48").meeting_log_interval,
+            timedelta(hours=48),
+        )
+
+    def test_meeting_log_interval_rejects_invalid_values(self) -> None:
+        for value in ("", "abc", "0", "-1", "1.5"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._load(RGA_MEETING_LOG_INTERVAL_HOURS=value)
 
 
 SPLIT_ENV_VARS = ("DISCORD_TOKEN", "RGA_REMINDER_VALUE")

@@ -22,7 +22,9 @@ app (Phase 5). Flat module project — no packages, cogs, or service layers.
   collection filtering, message formatting, chunk splitting, Gemini prompt
   building, response parsing), `GeminiClient` (aiohttp wrapper for
   `generateContent`; API key travels in the `x-goog-api-key` header and is
-  never logged), and `build_meeting_log_command` (`/meeting-log`).
+  never logged), `build_meeting_log_command` (`/meeting-log`), and
+  `MeetingLogScheduler` (60s `tasks.loop` periodic runs for the configured
+  auto source channels, posting to the configured auto post channel).
 - `embeds.py` — shared embed colors (`COLOR_*`), `truncate`, `error_embed`,
   `success_embed`. Every bot message/response is an embed; only the operations
   mention is plain `content`.
@@ -112,7 +114,11 @@ fail if run from another directory.
   `RGA_GEMINI_MODEL` (default `gemini-2.5-flash`), `RGA_MEETING_LOG_ROLE_IDS`
   (comma-separated; empty = administrators only, command hidden from others
   via `default_permissions(administrator=True)`; set = visible to all but
-  runtime role check).
+  runtime role check), `RGA_MEETING_LOG_WINDOW_HOURS` (default 72),
+  `RGA_MEETING_LOG_AUTO_SOURCE` (comma-separated source channel IDs;
+  empty = no periodic runs), `RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID`
+  (single post channel; unset with sources set = periodic runs log an
+  error and post nothing), `RGA_MEETING_LOG_INTERVAL_HOURS` (default 72).
 - Legacy vars still read: `RGA_TICKET_CATEGORY_ID`, `RGA_REMINDER_DAYS`.
 - Invalid config exits with a message. Discord **Message Content Intent** and
   **Server Members Intent** must be
@@ -225,9 +231,18 @@ fail if run from another directory.
   `/todo mention` (same permission as decide; excluded users may not run it).
 - Meeting log (`/meeting-log`, Phase 6): enabled only when `RGA_GEMINI_API_KEY`
   is set; the command is added to the tree from a
-  `build_meeting_log_command(config, database, gemini)` factory. Window is the
-  last 24h of the channel (`now - WINDOW` when there is no log or the latest
-  log is older than 24h, `latest.covered_until` otherwise). Collection reads
+  `build_meeting_log_command(config, database, gemini)` factory. Window is
+  the last `config.meeting_log_window` (default 72h) of the channel
+  (`now - window` when there is no log or the latest log is older than the
+  window, `latest.covered_until` otherwise). Periodic runs
+  (`MeetingLogScheduler`, started from `main.py` only when the Gemini key
+  is set and auto sources are configured) are due per source when its
+  latest log's `created_at + meeting_log_interval` has passed (no log =
+  due on the first tick); they collect from the source channel and post
+  to `meeting_log_auto_post_channel_id` (unset = logged error, no
+  fallback post), while `record(...)` stays keyed to the source channel
+  and the previous-log jump link points at the post channel. Failed or
+  empty periodic runs retry no sooner than 1h later (in-memory only). Collection reads
   up to 1000 messages via `channel.history(limit=1000, before=now)` and drops
   anything at or before `since`; bots and blank messages are filtered by
   `collectable_entries`, bodies are cut to 500 chars per line
