@@ -35,7 +35,7 @@ from jev import (
     evaluate_application_status,
 )
 from lecture import LectureCommands, LectureScheduler, has_lecture_permission
-from meeting_log import GeminiClient, build_meeting_log_command
+from meeting_log import GeminiClient, MeetingLogScheduler, build_meeting_log_command
 from todotodo import (
     TodoCommands,
     TodoRegistrationScheduler,
@@ -522,6 +522,7 @@ class RGAAssistant(discord.Client):
         self.meeting_session: aiohttp.ClientSession | None = None
         self.meeting_client: GeminiClient | None = None
         self.meeting_log_database: MeetingLogDatabase | None = None
+        self.meeting_log_scheduler: MeetingLogScheduler | None = None
 
     async def setup_hook(self) -> None:
         assert self.pool is None
@@ -597,6 +598,14 @@ class RGAAssistant(discord.Client):
                     self.config, self.meeting_log_database, self.meeting_client
                 )
             )
+            if self.config.meeting_log_auto_source_channels:
+                self.meeting_log_scheduler = MeetingLogScheduler(
+                    self,
+                    self.config,
+                    self.meeting_log_database,
+                    self.meeting_client,
+                )
+                self.meeting_log_scheduler.start()
         self.reminder_loop.start()
         self.lecture_scheduler.start()
         try:
@@ -649,9 +658,13 @@ class RGAAssistant(discord.Client):
             self.config.todo_role_ids,
         )
         logger.info(
-            "Meeting log feature: %s; roles=%s",
+            "Meeting log feature: %s; roles=%s; auto sources=%s; "
+            "auto post channel=%s; auto interval=%s hours",
             "enabled" if self.meeting_client is not None else "disabled",
             self.config.meeting_log_role_ids,
+            self.config.meeting_log_auto_source_channels,
+            self.config.meeting_log_auto_post_channel_id,
+            int(self.config.meeting_log_interval.total_seconds() // 3600),
         )
         scanned = 0
         for guild in self.guilds:

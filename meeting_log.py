@@ -1,8 +1,11 @@
-"""議事録作成コマンド ``/meeting-log`` (Phase 6).
+"""議事録作成コマンド ``/meeting-log`` (Phase 6) と定期作成。
 
-Gemini API に過去24時間の会話を渡し、おふざけ(雑談・冗談・ネタ投稿)を
-除外して真面目な話題だけを抽出した議事録を生成する。APIキーは
-``x-goog-api-key`` ヘッダで送り、ログには絶対に出力しない。
+Gemini API に過去 ``RGA_MEETING_LOG_WINDOW_HOURS`` 時間 (既定72時間) の
+会話を渡し、おふざけ(雑談・冗談・ネタ投稿)を除外して真面目な話題だけを
+抽出した議事録を生成する。定期作成では収集元チャンネル
+(``RGA_MEETING_LOG_AUTO_SOURCE``) の会話を、設定した投稿先チャンネル
+(``RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID``) へ投稿する。
+APIキーは ``x-goog-api-key`` ヘッダで送り、ログには絶対に出力しない。
 """
 
 import asyncio
@@ -16,6 +19,7 @@ import aiohttp
 import discord
 import psycopg
 from discord import app_commands
+from discord.ext import tasks
 
 from config import Config
 from database import MeetingLogDatabase
@@ -36,6 +40,10 @@ CHUNK_TARGET_CHARS = 20000
 # Bot 内の JST 固定 (main.py と同じ扱い)。
 JST = timezone(timedelta(hours=9), name="JST")
 
+# 定期作成のチェック間隔と、失敗時の再試行を抑える間隔。
+MEETING_LOG_TICK_SECONDS = 60
+MEETING_LOG_AUTO_RETRY_DELAY = timedelta(hours=1)
+
 
 def compute_since(
     latest: dict[str, Any] | None,
@@ -51,6 +59,20 @@ def compute_since(
     if latest is None or now - latest["created_at"] >= window:
         return now - window
     return latest["covered_until"]
+
+
+def is_auto_due(
+    latest: dict[str, Any] | None,
+    now: datetime,
+    interval: timedelta,
+) -> bool:
+    """Return True when the periodic run is due for a source channel.
+
+    With no previous log the first run happens on the first scheduler
+    tick; afterwards each run is due ``interval`` after the previous
+    log's ``created_at``.
+    """
+    return latest is None or now - latest["created_at"] >= interval
 
 
 def collectable_entries(
@@ -433,6 +455,253 @@ async def generate_meeting_log(
 _CHANNEL_LOCKS: dict[int, asyncio.Lock] = {}
 
 
+async def generate_and_post_meeting_log(
+    config: Config,
+    database: MeetingLogDatabase,
+    gemini: GeminiClient,
+    *,
+    guild_id: int,
+    source_channel_id: int,
+    source_channel: Any,
+    post_channel: Any,
+    post_channel_id: int,
+    latest: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> str:
+    """Generate a meeting log from source_channel and post it.
+
+    'latest' is the newest stored log for the source channel (already
+    fetched by the caller under the per-channel lock); None means no
+    previous log. The previous-message link in the embed points at
+    post_channel_id because that is where prior logs were posted,
+    while the stored row keeps source_channel_id so the periodic
+    due check and compute_since stay keyed to the source.
+
+    Returns a status string: posted, no_messages, empty,
+    gemini_error or post_failed.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    since = compute_since(latest, now, config.meeting_log_window)
+    previous_summary = latest["summary"] if latest else None
+    previous_message_id = int(latest["message_id"]) if latest else None
+
+    entries: list[tuple[datetime, bool, str, str]] = []
+    async for message in source_channel.history(limit=COLLECTION_LIMIT, before=now):
+        if message.created_at <= since:
+            continue
+        entries.append(
+            (
+                message.created_at,
+                message.author.bot,
+                message.author.display_name,
+                message.content,
+            )
+        )
+    collected = collectable_entries(entries)
+    lines = format_messages(collected)
+    if not lines:
+        return "no_messages"
+
+    try:
+        result = await generate_meeting_log(gemini, lines, previous_summary)
+    except GeminiError as exc:
+        logger.warning("Meeting log generation failed: %s", exc)
+        return "gemini_error"
+    if is_empty_extraction(result):
+        return "empty"
+
+    newest_created_at = collected[-1][0]
+    embed = build_meeting_log_embed(
+        result,
+        since,
+        newest_created_at,
+        guild_id,
+        post_channel_id,
+        previous_message_id,
+    )
+    try:
+        sent = await post_channel.send(embed=embed)
+    except discord.HTTPException as exc:
+        logger.warning(
+            "Meeting log post failed: HTTPException status=%s", exc.status
+        )
+        return "post_failed"
+    try:
+        await database.record(
+            guild_id,
+            source_channel_id,
+            sent.id,
+            build_summary_text(result),
+            newest_created_at,
+        )
+    except psycopg.Error:
+        logger.exception("Meeting log record failed")
+    return "posted"
+
+
+def _channel_guild_id(channel: Any) -> int | None:
+    guild_id = getattr(channel, "guild_id", None)
+    if isinstance(guild_id, int):
+        return guild_id
+    guild = getattr(channel, "guild", None)
+    guild_id = getattr(guild, "id", None)
+    return guild_id if isinstance(guild_id, int) else None
+
+
+class MeetingLogScheduler:
+    """Periodically creates meeting logs for the configured sources.
+
+    Each source in RGA_MEETING_LOG_AUTO_SOURCE is processed once
+    RGA_MEETING_LOG_INTERVAL_HOURS has passed since its latest
+    stored log (immediately on the first tick when there is none).
+    Results are posted to RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID;
+    when that is unset the run is an error (logged, nothing posted)
+    rather than silently posting to the source channel. Failed or
+    empty runs are retried no sooner than
+    MEETING_LOG_AUTO_RETRY_DELAY later so a broken channel or API
+    does not produce a request every tick.
+    """
+
+    def __init__(
+        self,
+        client: discord.Client,
+        config: Config,
+        database: MeetingLogDatabase,
+        gemini: GeminiClient,
+    ) -> None:
+        self.client = client
+        self.config = config
+        self.database = database
+        self.gemini = gemini
+        self._last_attempt_at: dict[int, datetime] = {}
+
+    def start(self) -> None:
+        self.auto_loop.start()
+        logger.info(
+            "Meeting log auto scheduler started: sources=%s; "
+            "post_channel=%s; interval_hours=%s",
+            self.config.meeting_log_auto_source_channels,
+            self.config.meeting_log_auto_post_channel_id,
+            int(self.config.meeting_log_interval.total_seconds() // 3600),
+        )
+
+    @tasks.loop(seconds=MEETING_LOG_TICK_SECONDS)
+    async def auto_loop(self) -> None:
+        try:
+            await self.run_due()
+        except Exception:  # keep the loop alive on unexpected errors
+            logger.exception("Unexpected error while running meeting log scheduler")
+
+    @auto_loop.before_loop
+    async def before_auto_loop(self) -> None:
+        await self.client.wait_until_ready()
+
+    async def run_due(
+        self, now: datetime | None = None
+    ) -> dict[int, str]:
+        """Run every due source once and return per-channel statuses."""
+        if now is None:
+            now = datetime.now(timezone.utc)
+        results: dict[int, str] = {}
+        for channel_id in self.config.meeting_log_auto_source_channels:
+            try:
+                results[channel_id] = await self._run_source(channel_id, now)
+            except Exception:  # keep other sources running
+                logger.exception(
+                    "Unexpected error while running meeting log for channel %s",
+                    channel_id,
+                )
+                results[channel_id] = "error"
+        return results
+
+    def _is_throttled(self, channel_id: int, now: datetime) -> bool:
+        last_attempt_at = self._last_attempt_at.get(channel_id)
+        return (
+            last_attempt_at is not None
+            and now - last_attempt_at < MEETING_LOG_AUTO_RETRY_DELAY
+        )
+
+    async def _run_source(self, channel_id: int, now: datetime) -> str:
+        if self._is_throttled(channel_id, now):
+            return "throttled"
+        post_channel_id = self.config.meeting_log_auto_post_channel_id
+        if post_channel_id is None:
+            self._last_attempt_at[channel_id] = now
+            logger.error(
+                "Meeting log auto run failed: post channel is not "
+                "configured (RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID) "
+                "channel_id=%s",
+                channel_id,
+            )
+            return "post_channel_unset"
+        source_channel = await self._resolve_channel(channel_id)
+        if source_channel is None:
+            self._last_attempt_at[channel_id] = now
+            return "channel_unavailable"
+        guild_id = _channel_guild_id(source_channel)
+        if guild_id is None:
+            self._last_attempt_at[channel_id] = now
+            logger.error(
+                "Meeting log source channel has no guild: channel_id=%s",
+                channel_id,
+            )
+            return "channel_unavailable"
+        lock = _CHANNEL_LOCKS.setdefault(channel_id, asyncio.Lock())
+        async with lock:
+            try:
+                latest = await self.database.latest_log(guild_id, channel_id)
+            except psycopg.Error:
+                logger.exception(
+                    "Meeting log lookup failed: channel_id=%s", channel_id
+                )
+                self._last_attempt_at[channel_id] = now
+                return "lookup_failed"
+            if not is_auto_due(
+                latest, now, self.config.meeting_log_interval
+            ):
+                return "not_due"
+            self._last_attempt_at[channel_id] = now
+            post_channel = await self._resolve_channel(post_channel_id)
+            if post_channel is None:
+                return "channel_unavailable"
+            actual_post_channel_id = getattr(post_channel, "id", post_channel_id)
+            if not isinstance(actual_post_channel_id, int):
+                actual_post_channel_id = post_channel_id
+            status = await generate_and_post_meeting_log(
+                self.config,
+                self.database,
+                self.gemini,
+                guild_id=guild_id,
+                source_channel_id=channel_id,
+                source_channel=source_channel,
+                post_channel=post_channel,
+                post_channel_id=actual_post_channel_id,
+                latest=latest,
+                now=now,
+            )
+            if status == "posted":
+                self._last_attempt_at.pop(channel_id, None)
+            return status
+
+    async def _resolve_channel(self, channel_id: int) -> Any | None:
+        try:
+            get_channel = getattr(self.client, "get_channel", None)
+            channel = (
+                get_channel(channel_id) if callable(get_channel) else None
+            )
+            if channel is None:
+                channel = await self.client.fetch_channel(channel_id)
+            return channel
+        except discord.HTTPException as exc:
+            logger.error(
+                "Meeting log channel unavailable: channel_id=%s status=%s",
+                channel_id,
+                getattr(exc, "status", type(exc).__name__),
+            )
+            return None
+
+
 def build_meeting_log_command(
     config: Config,
     database: MeetingLogDatabase | None,
@@ -492,7 +761,7 @@ def build_meeting_log_command(
         channel_id = interaction.channel_id
         channel = interaction.channel
         assert channel_id is not None
-        now = datetime.now(timezone.utc)
+        assert channel is not None
         try:
             latest = await database.latest_log(guild_id, channel_id)
         except psycopg.Error:
@@ -504,91 +773,44 @@ def build_meeting_log_command(
                 ephemeral=True,
             )
             return
-        since = compute_since(latest, now, config.meeting_log_window)
-        previous_summary = latest["summary"] if latest else None
-        previous_message_id = int(latest["message_id"]) if latest else None
-
-        entries: list[tuple[datetime, bool, str, str]] = []
-        async for message in channel.history(limit=COLLECTION_LIMIT, before=now):
-            if message.created_at <= since:
-                continue
-            entries.append(
-                (
-                    message.created_at,
-                    message.author.bot,
-                    message.author.display_name,
-                    message.content,
-                )
-            )
-        collected = collectable_entries(entries)
-        lines = format_messages(collected)
-        if not lines:
-            await interaction.followup.send(
-                embed=error_embed("対象となるメッセージがありません。"),
-                ephemeral=True,
-            )
-            return
-
-        try:
-            result = await generate_meeting_log(gemini, lines, previous_summary)
-        except GeminiError as exc:
-            logger.warning("Meeting log generation failed: %s", exc)
-            await interaction.followup.send(
-                embed=error_embed(
-                    "議事録の作成に失敗しました。しばらくしてからもう一度お試しください。"
-                ),
-                ephemeral=True,
-            )
-            return
-        if is_empty_extraction(result):
-            await interaction.followup.send(
-                embed=error_embed("真面目な話題が見つかりませんでした。"),
-                ephemeral=True,
-            )
-            return
-
-        newest_created_at = collected[-1][0]
-        embed = build_meeting_log_embed(
-            result,
-            since,
-            newest_created_at,
-            guild_id,
-            channel_id,
-            previous_message_id,
+        status = await generate_and_post_meeting_log(
+            config,
+            database,
+            gemini,
+            guild_id=guild_id,
+            source_channel_id=channel_id,
+            source_channel=channel,
+            post_channel=channel,
+            post_channel_id=channel_id,
+            latest=latest,
         )
-        try:
-            sent = await channel.send(embed=embed)
-        except discord.HTTPException as exc:
-            logger.warning(
-                "Meeting log post failed: HTTPException status=%s", exc.status
-            )
-            await interaction.followup.send(
-                embed=error_embed("議事録の投稿に失敗しました。"),
-                ephemeral=True,
-            )
+        if status == "posted":
+            # The interaction was deferred with thinking=True but the result
+            # is posted publicly via channel.send; delete the ephemeral
+            # "thinking" response so the spinner does not linger until the
+            # interaction times out.
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Failed to delete the meeting log thinking response: "
+                    "HTTPException status=%s",
+                    exc.status,
+                )
             return
-        try:
-            await database.record(
-                guild_id,
-                channel_id,
-                sent.id,
-                build_summary_text(result),
-                newest_created_at,
-            )
-        except psycopg.Error:
-            logger.exception("Meeting log record failed")
-        # The interaction was deferred with thinking=True but the result is
-        # posted publicly via channel.send; delete the ephemeral "thinking"
-        # response so the spinner does not linger until the interaction
-        # times out.
-        try:
-            await interaction.delete_original_response()
-        except discord.HTTPException as exc:
-            logger.warning(
-                "Failed to delete the meeting log thinking response: "
-                "HTTPException status=%s",
-                exc.status,
-            )
+        error_messages = {
+            "no_messages": "対象となるメッセージがありません。",
+            "empty": "真面目な話題が見つかりませんでした。",
+            "post_failed": "議事録の投稿に失敗しました。",
+        }
+        message = error_messages.get(
+            status,
+            "議事録の作成に失敗しました。しばらくしてからもう一度お試しください。",
+        )
+        await interaction.followup.send(
+            embed=error_embed(message),
+            ephemeral=True,
+        )
 
     window_hours = int(config.meeting_log_window.total_seconds() // 3600)
     window_description = f"過去{window_hours}時間の会話から議事録を作成します(運営用)。"

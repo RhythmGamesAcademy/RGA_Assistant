@@ -270,7 +270,10 @@ class Config:
     gemini_api_key: str | None
     gemini_model: str
     meeting_log_role_ids: tuple[int, ...]
-    meeting_log_window: timedelta = timedelta(hours=24)
+    meeting_log_auto_source_channels: tuple[int, ...] = ()
+    meeting_log_auto_post_channel_id: int | None = None
+    meeting_log_interval: timedelta = timedelta(hours=72)
+    meeting_log_window: timedelta = timedelta(hours=72)
 
 
 def load_config() -> Config:
@@ -461,13 +464,27 @@ def load_config() -> Config:
     )
     meeting_log_window_hours_text = os.getenv(
         "RGA_MEETING_LOG_WINDOW_HOURS",
-        "24",
+        "72",
     ).strip()
     meeting_log_window_hours = parse_positive_int(
         meeting_log_window_hours_text,
         "RGA_MEETING_LOG_WINDOW_HOURS",
     )
     meeting_log_window = timedelta(hours=meeting_log_window_hours)
+    meeting_log_auto_source_channels = parse_discord_ids(
+        os.getenv("RGA_MEETING_LOG_AUTO_SOURCE", ""),
+        "RGA_MEETING_LOG_AUTO_SOURCE",
+        allow_empty=True,
+    )
+    meeting_log_auto_post_channel_id = parse_optional_id(
+        os.getenv("RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID", ""),
+        "RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID",
+    )
+    meeting_log_interval_hours = parse_positive_int(
+        os.getenv("RGA_MEETING_LOG_INTERVAL_HOURS", "72").strip(),
+        "RGA_MEETING_LOG_INTERVAL_HOURS",
+    )
+    meeting_log_interval = timedelta(hours=meeting_log_interval_hours)
     return Config(
         discord_token=token,
         ticket_category_ids=category_ids,
@@ -506,5 +523,8 @@ def load_config() -> Config:
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
         meeting_log_role_ids=meeting_log_role_ids,
+        meeting_log_auto_source_channels=meeting_log_auto_source_channels,
+        meeting_log_auto_post_channel_id=meeting_log_auto_post_channel_id,
+        meeting_log_interval=meeting_log_interval,
         meeting_log_window=meeting_log_window,
     )

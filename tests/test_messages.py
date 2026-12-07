@@ -58,6 +58,10 @@ def make_config(**overrides) -> Config:
         gemini_api_key=None,
         gemini_model="gemini-2.5-flash",
         meeting_log_role_ids=(),
+        meeting_log_auto_source_channels=(),
+        meeting_log_auto_post_channel_id=None,
+        meeting_log_interval=timedelta(hours=72),
+        meeting_log_window=timedelta(hours=72),
     )
     settings.update(overrides)
     return Config(**settings)

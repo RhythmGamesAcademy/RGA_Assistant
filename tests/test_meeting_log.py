@@ -2,15 +2,18 @@ import asyncio
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from embeds import MAX_DESCRIPTION
 from unittest.mock import patch
 
+import meeting_log
 from meeting_log import (
     CHUNK_TARGET_CHARS,
     MERGE_SCHEMA,
     GeminiClient,
     GeminiError,
+    MeetingLogScheduler,
     build_chunk_prompt,
     build_meeting_log_embed,
     build_merge_prompt,
@@ -21,6 +24,7 @@ from meeting_log import (
     format_messages,
     generate_meeting_log,
     has_meeting_log_permission,
+    is_auto_due,
     is_empty_extraction,
     parse_gemini_response,
     split_into_chunks,
@@ -316,6 +320,215 @@ class GenerateMeetingLogTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(GeminiError):
             await generate_meeting_log(FailingGemini(), ["a" * 600] * 60, None)
+
+
+
+class AutoDueTests(unittest.TestCase):
+    def test_no_log_is_due(self) -> None:
+        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+        self.assertTrue(is_auto_due(None, now, timedelta(hours=72)))
+
+    def test_recent_log_is_not_due(self) -> None:
+        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+        latest = {"created_at": now - timedelta(hours=1)}
+        self.assertFalse(is_auto_due(latest, now, timedelta(hours=72)))
+
+    def test_log_at_interval_is_due(self) -> None:
+        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+        latest = {"created_at": now - timedelta(hours=72)}
+        self.assertTrue(is_auto_due(latest, now, timedelta(hours=72)))
+
+
+class FakeSourceChannel:
+    def __init__(self, channel_id, guild_id, messages):
+        self.id = channel_id
+        self.guild_id = guild_id
+        self._messages = messages
+        self.history_calls = 0
+
+    def history(self, limit=None, before=None):
+        self.history_calls += 1
+        messages = list(self._messages)
+
+        async def _generate():
+            for message in messages:
+                yield message
+
+        return _generate()
+
+
+class FakePostChannel:
+    def __init__(self, channel_id):
+        self.id = channel_id
+        self.sent = []
+
+    async def send(self, embed=None):
+        self.sent.append(embed)
+        return SimpleNamespace(id=999)
+
+
+class FakeMeetingLogDatabase:
+    def __init__(self, latest=None):
+        self.latest = latest
+        self.records = []
+        self.latest_calls = []
+
+    async def latest_log(self, guild_id, channel_id):
+        self.latest_calls.append((guild_id, channel_id))
+        return self.latest
+
+    async def record(self, guild_id, channel_id, message_id, summary, covered_until):
+        self.records.append(
+            (guild_id, channel_id, message_id, summary, covered_until)
+        )
+
+
+class FakeAutoGemini:
+    def __init__(self, result=None):
+        self.calls = 0
+        self.result = result or {
+            "similar": False,
+            "topics": [{"title": "申請", "summary": "申請について話した"}],
+            "decisions": ["案を採用"],
+            "todos": [],
+        }
+
+    async def generate_json(self, prompt, schema):
+        self.calls += 1
+        return self.result
+
+
+class FakeAutoClient:
+    def __init__(self, channels):
+        self._channels = channels
+
+    def get_channel(self, channel_id):
+        return self._channels.get(channel_id)
+
+    async def fetch_channel(self, channel_id):
+        return self._channels[channel_id]
+
+    async def wait_until_ready(self):
+        return None
+
+
+def make_auto_config(**overrides):
+    values = dict(
+        meeting_log_window=timedelta(hours=72),
+        meeting_log_interval=timedelta(hours=72),
+        meeting_log_auto_source_channels=(111,),
+        meeting_log_auto_post_channel_id=222,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        meeting_log._CHANNEL_LOCKS.clear()
+        self.now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+
+    def _message(self, content="真面目な話です"):
+        return SimpleNamespace(
+            created_at=self.now - timedelta(hours=1),
+            author=SimpleNamespace(bot=False, display_name="太郎"),
+            content=content,
+        )
+
+    def _scheduler(self, messages=None, latest=None, config=None, gemini=None):
+        source = FakeSourceChannel(
+            111, 20, messages if messages is not None else [self._message()]
+        )
+        post = FakePostChannel(222)
+        database = FakeMeetingLogDatabase(latest=latest)
+        gemini = gemini or FakeAutoGemini()
+        scheduler = MeetingLogScheduler(
+            FakeAutoClient({111: source, 222: post}),
+            config or make_auto_config(),
+            database,
+            gemini,
+        )
+        return scheduler, source, post, database, gemini
+
+    async def test_posts_to_configured_channel_and_records_source(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "posted"})
+        self.assertEqual(gemini.calls, 1)
+        self.assertEqual(database.latest_calls, [(20, 111)])
+        self.assertEqual(len(post.sent), 1)
+        self.assertIn("対象期間", post.sent[0].description)
+        self.assertEqual(len(database.records), 1)
+        guild_id, channel_id, message_id, summary, covered_until = database.records[0]
+        self.assertEqual((guild_id, channel_id, message_id), (20, 111, 999))
+        self.assertEqual(covered_until, self.now - timedelta(hours=1))
+        self.assertEqual(json.loads(summary)["decisions"], ["案を採用"])
+
+    async def test_not_due_when_latest_log_is_recent(self) -> None:
+        latest = {
+            "created_at": self.now - timedelta(hours=1),
+            "covered_until": self.now - timedelta(hours=2),
+            "summary": "前回",
+            "message_id": 555,
+        }
+        scheduler, source, post, database, gemini = self._scheduler(latest=latest)
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "not_due"})
+        self.assertEqual(gemini.calls, 0)
+        self.assertEqual(post.sent, [])
+        self.assertEqual(source.history_calls, 0)
+
+    async def test_post_channel_unset_is_error_and_throttled(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler(
+            config=make_auto_config(meeting_log_auto_post_channel_id=None)
+        )
+        with self.assertLogs("rga_assistant", level="ERROR") as logs:
+            results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "post_channel_unset"})
+        self.assertTrue(any("AUTO_POST_CHANNEL_ID" in line for line in logs.output))
+        self.assertEqual(gemini.calls, 0)
+        self.assertEqual(database.latest_calls, [])
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "throttled"})
+        results = await scheduler.run_due(now=self.now + timedelta(hours=2))
+        self.assertEqual(results, {111: "post_channel_unset"})
+
+    async def test_no_messages_is_throttled_until_retry_delay(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler(messages=[])
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "no_messages"})
+        self.assertEqual(post.sent, [])
+        self.assertEqual(database.records, [])
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "throttled"})
+        self.assertEqual(source.history_calls, 1)
+        results = await scheduler.run_due(now=self.now + timedelta(hours=2))
+        self.assertEqual(results, {111: "no_messages"})
+        self.assertEqual(source.history_calls, 2)
+
+    async def test_previous_link_points_at_post_channel(self) -> None:
+        latest = {
+            "created_at": self.now - timedelta(hours=73),
+            "covered_until": self.now - timedelta(hours=74),
+            "summary": "前回",
+            "message_id": 555,
+        }
+        gemini = FakeAutoGemini(
+            result={
+                "similar": True,
+                "topics": [{"title": "申請", "summary": "続き"}],
+                "decisions": [],
+                "todos": [],
+            }
+        )
+        scheduler, source, post, database, gemini = self._scheduler(
+            latest=latest, gemini=gemini
+        )
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "posted"})
+        self.assertIn(
+            "https://discord.com/channels/20/222/555", post.sent[0].description
+        )
 
 
 if __name__ == "__main__":
