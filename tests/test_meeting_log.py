@@ -198,6 +198,20 @@ class EmbedTests(unittest.TestCase):
         )
         self.assertLessEqual(len(embed.description or ""), MAX_DESCRIPTION)
 
+    def test_embed_footer_contains_ai_disclaimer(self) -> None:
+        result = {"similar": False, "topics": [{"title": "t", "summary": "s"}], "decisions": [], "todos": []}
+        embed = build_meeting_log_embed(
+            result,
+            datetime(2026, 10, 27, 9, 0, tzinfo=timezone.utc),
+            datetime(2026, 10, 27, 10, 0, tzinfo=timezone.utc),
+            None,
+            None,
+            None,
+        )
+        footer_text = embed.footer.text if embed.footer else ""
+        self.assertIn("※この議事録はAIによって自動作成されていますので内容に誤りがある可能性があります", footer_text)
+        self.assertIn("※/today時点での情報のため、今後変わる可能性があります", footer_text)
+
     def test_summary_text_round_trips(self) -> None:
         result = {"similar": True, "topics": [{"title": "t", "summary": "s"}], "decisions": ["d"], "todos": []}
         text = build_summary_text(result)

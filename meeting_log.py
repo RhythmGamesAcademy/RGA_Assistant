@@ -313,7 +313,15 @@ def build_meeting_log_embed(
             f"https://discord.com/channels/{guild_id}/{channel_id}/{previous_message_id}"
         )
     description = truncate("\n".join(lines).strip(), MAX_DESCRIPTION)
-    return discord.Embed(title="議事録", description=description, color=COLOR_INFO)
+    embed = discord.Embed(title="議事録", description=description, color=COLOR_INFO)
+    # AIが自動作成した議事録である旨の注記を、本文とは別枠のフッターに表示する。
+    embed.set_footer(
+        text=(
+            "※この議事録はAIによって自動作成されていますので内容に誤りがある可能性があります\n"
+            "※/today時点での情報のため、今後変わる可能性があります"
+        )
+    )
+    return embed
 
 
 def build_summary_text(result: dict[str, Any]) -> str:
