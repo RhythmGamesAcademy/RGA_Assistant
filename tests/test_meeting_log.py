@@ -210,7 +210,7 @@ class EmbedTests(unittest.TestCase):
         )
         footer_text = embed.footer.text if embed.footer else ""
         self.assertIn("※この議事録はAIによって自動作成されていますので内容に誤りがある可能性があります", footer_text)
-        self.assertIn("※/today時点での情報のため、今後変わる可能性があります", footer_text)
+        self.assertIn("※2026/10/27時点での情報のため、今後変わる可能性があります", footer_text)
 
     def test_summary_text_round_trips(self) -> None:
         result = {"similar": True, "topics": [{"title": "t", "summary": "s"}], "decisions": ["d"], "todos": []}
@@ -520,7 +520,7 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, {111: "no_messages"})
         self.assertEqual(source.history_calls, 2)
 
-    async def test_previous_link_points_at_post_channel(self) -> None:
+    async def test_no_previous_link_in_auto_post(self) -> None:
         latest = {
             "created_at": self.now - timedelta(hours=73),
             "covered_until": self.now - timedelta(hours=74),
@@ -540,9 +540,9 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         )
         results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "posted"})
-        self.assertIn(
-            "https://discord.com/channels/20/222/555", post.sent[0].description
-        )
+        description = post.sent[0].description or ""
+        self.assertNotIn("前回の議事録", description)
+        self.assertNotIn("https://discord.com/channels/20/222/555", description)
 
 
 if __name__ == "__main__":

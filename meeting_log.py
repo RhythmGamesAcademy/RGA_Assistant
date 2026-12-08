@@ -288,6 +288,7 @@ def build_meeting_log_embed(
     guild_id: int | None,
     channel_id: int | None,
     previous_message_id: int | None,
+    show_previous_link: bool = True,
 ) -> discord.Embed:
     """Compose the public meeting log embed (JST times, capped description)."""
     lines = [
@@ -304,6 +305,7 @@ def build_meeting_log_embed(
     lines.extend(f"- {point}" for point in points)
     if (
         result.get("similar")
+        and show_previous_link
         and previous_message_id is not None
         and guild_id is not None
         and channel_id is not None
@@ -318,7 +320,7 @@ def build_meeting_log_embed(
     embed.set_footer(
         text=(
             "※この議事録はAIによって自動作成されていますので内容に誤りがある可能性があります\n"
-            "※/today時点での情報のため、今後変わる可能性があります"
+            f"※{window_end.astimezone(JST):%Y/%m/%d}時点での情報のため、今後変わる可能性があります"
         )
     )
     return embed
@@ -475,6 +477,7 @@ async def generate_and_post_meeting_log(
     post_channel_id: int,
     latest: dict[str, Any] | None,
     now: datetime | None = None,
+    show_previous_link: bool = True,
 ) -> str:
     """Generate a meeting log from source_channel and post it.
 
@@ -527,6 +530,7 @@ async def generate_and_post_meeting_log(
         guild_id,
         post_channel_id,
         previous_message_id,
+        show_previous_link,
     )
     try:
         sent = await post_channel.send(embed=embed)
@@ -687,6 +691,7 @@ class MeetingLogScheduler:
                 post_channel_id=actual_post_channel_id,
                 latest=latest,
                 now=now,
+                show_previous_link=False,
             )
             if status == "posted":
                 self._last_attempt_at.pop(channel_id, None)
