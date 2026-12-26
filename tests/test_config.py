@@ -325,6 +325,68 @@ class MeetingLogLoadConfigTests(unittest.TestCase):
                     self._load(RGA_MEETING_LOG_INTERVAL_HOURS=value)
 
 
+ANALYTICS_ENV_VARS = (
+    "RGA_ANALYTICS_DATABASE_URL",
+    "RGA_ACTIVITY_GUILD_ID",
+    "RGA_ANNOUNCE_CHANNEL_ID",
+    "RGA_ACTIVITY_ROLE_IDS",
+    "RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS",
+)
+
+
+class ActivityAnalyticsConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved = {name: os.environ.get(name) for name in ANALYTICS_ENV_VARS}
+        for name in ANALYTICS_ENV_VARS:
+            os.environ.pop(name, None)
+
+    def tearDown(self) -> None:
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def _load(self, **values):
+        env = {
+            "DISCORD_TOKEN": "token",
+            "RGA_DATABASE_URL": "postgresql://u:p@localhost/db",
+            "RGA_TICKET_CATEGORY_IDS": "10",
+        }
+        env.update(values)
+        with patch.dict(os.environ, env), patch("config.load_env_files"):
+            return load_config()
+
+    def test_analytics_settings_default_off(self) -> None:
+        config = self._load()
+        self.assertIsNone(config.analytics_database_url)
+        self.assertIsNone(config.activity_guild_id)
+        self.assertIsNone(config.announce_channel_id)
+        self.assertEqual(config.activity_role_ids, ())
+        self.assertEqual(config.activity_excluded_channel_ids, ())
+
+    def test_analytics_database_url_requires_activity_guild_id(self) -> None:
+        with self.assertRaisesRegex(ValueError, "RGA_ACTIVITY_GUILD_ID"):
+            self._load(RGA_ANALYTICS_DATABASE_URL="postgresql://example.invalid/analytics")
+
+    def test_analytics_settings_are_loaded(self) -> None:
+        config = self._load(
+            RGA_ANALYTICS_DATABASE_URL=" postgresql://example.invalid/analytics ",
+            RGA_ACTIVITY_GUILD_ID=" 123 ",
+            RGA_ANNOUNCE_CHANNEL_ID="456",
+            RGA_ACTIVITY_ROLE_IDS="10,20,10",
+            RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS="30,40",
+        )
+        self.assertEqual(
+            config.analytics_database_url,
+            "postgresql://example.invalid/analytics",
+        )
+        self.assertEqual(config.activity_guild_id, 123)
+        self.assertEqual(config.announce_channel_id, 456)
+        self.assertEqual(config.activity_role_ids, (10, 20))
+        self.assertEqual(config.activity_excluded_channel_ids, (30, 40))
+
+
 SPLIT_ENV_VARS = ("DISCORD_TOKEN", "RGA_REMINDER_VALUE")
 
 

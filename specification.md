@@ -3,7 +3,7 @@
 **プロジェクト名：** RGA Assistant  
 **対象組織：** Rhythm Games Academy（RGA）  
 **バージョン：** 1.2.0  
-**ステータス：** Phase 1〜6 実装済み
+**ステータス：** Phase 1〜7 実装済み
 
 ## 1. 概要
 
@@ -315,6 +315,91 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 | `RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID` | `.setting` | 空 | いいえ | 定期作成した議事録の投稿先チャンネルID（単一）。収集元を設定しているのに未設定の場合、定期実行はエラー扱い |
 | `RGA_MEETING_LOG_INTERVAL_HOURS` | `.setting` | `72` | いいえ | 定期作成の間隔（正の整数時間） |
 
+### 3.6. 活動分析・告知反応分析（Phase 7）
+
+#### 目的
+
+サーバー内のメッセージ活動量と、告知チャンネルに投稿された告知へのリアクション傾向を可視化し、運営が活性度合い・常連・告知の反応を確認できるようにする。Discord内では `/activity` コマンド、ブラウザからは `web/` の運営向けダッシュボードで閲覧する。分析用データは Bot 本体の PostgreSQL とは分離した別データベース（Neon 等）に保存する。
+
+#### 構成
+
+| ファイル | 役割 |
+|---|---|
+| `analytics.py` | `AnalyticsTracker`（メッセージ・リアクション・削除・表示名変更の記録、起動時の直近30日告知同期）、`ActivityCommands`（`/activity` グループ）、埋め込み生成、JST日付処理・抜粋生成・常連判定補助などの純粋関数 |
+| `analytics_database.py` | `AnalyticsDatabase`（分析用DBのスキーマ作成と読み書き。独立した `AsyncConnectionPool` を使用し、Bot本体のDBとは別接続） |
+| `tools/backfill_activity.py` | 過去履歴取り込みCLI（`python -m tools.backfill_activity`） |
+| `main.py` | 分析機能有効時に別接続プールを開き `AnalyticsTracker` を生成し `/activity` を登録。`on_message`・`on_raw_reaction_add/remove`・`on_raw_message_delete`・`on_member_update` から記録。`on_ready` で直近30日分の告知を同期 |
+| `web/` | Hono + Vercel Functions + Neon（`@neondatabase/serverless`）のWebダッシュボード。Discord OAuth2 認証とロール制限 |
+
+分析機能は `RGA_ANALYTICS_DATABASE_URL`（`.env`）と `RGA_ACTIVITY_GUILD_ID`（`.setting`）の両方が設定された場合のみ有効になる（URLのみの設定は起動時エラー）。分析用DBの接続・初期化に失敗した場合は例外クラス名のみログし、分析機能を無効のまま Bot 本体の起動を継続する（`/activity` は未登録）。記録処理の例外はログに残し、既存のBot機能を停止させない。
+
+#### データモデル
+
+分析用DB（Bot本体のDBとは別接続・別データベース）に次の4テーブルを作成する。タイムスタンプは `TIMESTAMPTZ`（UTC）で保存し、集計・表示はJSTで行う。
+
+| テーブル | 主キー | 列 | 内容 |
+|---|---|---|---|
+| `messages` | `message_id` | `guild_id`, `channel_id`, `user_id`, `posted_at` | メッセージ本文は保存せず、メタデータのみ。`posted_at`・`(user_id, posted_at)`・`(channel_id, posted_at)` にインデックス。 |
+| `users` | `user_id` | `display_name`, `updated_at` | 表示名のキャッシュ。メンバー更新イベントで更新。 |
+| `announcements` | `message_id` | `channel_id`, `author_id`, `author_name`, `posted_at`, `excerpt`, `deleted_at` | 告知チャンネル本体の投稿。`excerpt` は最初の非空行の空白を詰めた先頭120文字（超過時は末尾を `…` に置換）。削除時は `deleted_at` を立て、一覧・集計から除外。 |
+| `announcement_reactions` | `(message_id, user_id, emoji)` | `message_id` は `announcements.message_id` への外部キー（`ON DELETE CASCADE`） | 人間のリアクション。カスタム絵文字は `名前:ID`、Unicode絵文字はその文字列をキーにする。 |
+
+保存範囲のルール:
+
+- メッセージ本文は保存しない（`messages` はIDと日時のみ、`announcements` は抜粋のみ）。
+- 活動量に計上するのは、対象ギルドの通常メッセージ（`default` / `reply` / `thread_starter_message`）のうち Bot・Webhook 以外の人間による投稿。Bot・Webhook の投稿は活動量に含めない。
+- 告知は `RGA_ANNOUNCE_CHANNEL_ID` のチャンネル**本体**への投稿が対象。Bot・Webhook の投稿も告知としては記録する。アナウンスチャンネル配下のスレッドは告知ではなく活動量として扱う。
+- リアクションは告知チャンネル本体の告知に対する Bot 以外のユーザーのものだけを記録する。
+- `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` のチャンネルとその配下のスレッドは、**活動量**（`messages` の記録）から除外する。除外は活動量のみに適用し、告知チャンネル本体の告知記録・リアクション・削除検知・起動時同期は除外指定でも継続する。
+
+#### 集計定義
+
+- 期間の日付境界はすべて JST。`posted_at >= 開始日 00:00 JST` かつ `posted_at < 翌日 00:00 JST` で絞り込む。
+- **常連**: 直近30日（JSTの今日を含む30日間、`today - 29日`〜`today`）に10日以上発言したユーザー。発言日数は JST の日付で distinct に数える。
+- **平均間隔の目安**: `30 ÷ 発言日数` を小数第1位に四捨五入（`average_interval_days` / Web の `averageIntervalDays`）。発言日数0以下は `null`（表示は `-`）。
+- 最多日は対象期間内でメッセージ数最大の日（同数は古い日）。
+- 告知のリアクション集計は `reaction_count`（リアクション行数）と `unique_reactors`（ユニークユーザー数）、絵文字別内訳。
+
+#### コマンド（`/activity`）
+
+分析機能が有効な場合のみ登録。実行権限は管理者または `RGA_ACTIVITY_ROLE_IDS` のロール保持者（空なら管理者のみ）。結果はすべて ephemeral。対象ギルド（`RGA_ACTIVITY_GUILD_ID`）以外のサーバーとDMでは実行不可。
+
+| コマンド | 内容 | 引数 |
+|---|---|---|
+| `/activity summary` | 期間内のメッセージ数・発言者数・常連数（直近30日）・最多日を表示。 | `days`（1〜365、既定30） |
+| `/activity day` | 指定日（JST）のメッセージ数・発言者数と、その日の告知一覧を表示。`RGA_ANNOUNCE_CHANNEL_ID` 未設定時は告知なしとして表示。 | `date`（`YYYY-MM-DD`、必須） |
+| `/activity regulars` | 常連一覧（発言日数・発言数・平均間隔の目安）を表示。 | `limit`（1〜25、既定10） |
+| `/activity announcements` | 告知一覧（投稿日時・投稿者・抜粋・リアクション数/ユニーク人数/絵文字内訳・リンク）を新しい順に表示。`RGA_ANNOUNCE_CHANNEL_ID` 未設定時はエラー。 | `limit`（1〜25、既定10） |
+
+#### Web ダッシュボード（`web/`）
+
+- 構成: `web/src/app.ts`（Honoルーター）、`web/src/auth.ts`（OAuth URL・署名付きトークン・ロール判定）、`web/src/discord.ts`（Discord OAuth2/APIクライアント）、`web/src/config.ts`（環境変数の検証）、`web/src/db.ts`（Neon経由のSELECTと集計）、`web/src/analytics.ts`（期間・JST変換・ヒートマップ・平均間隔）、`web/src/views/*.ts`（HTMLビュー）、`web/api/index.ts`（Vercel Functions エントリ）、`web/api/dev.ts`（ローカル開発サーバー、`PORT` 既定3000）。
+- ルート: `/healthz`（認証不要、`ok`）、`/auth/login`、`/auth/callback`、`POST /auth/logout`、`/`（概要）、`/announcements`（最大100件、`sort=newest|reactions`）、`/regulars`、`/daily`。期間は `days=7|30|90|all`（既定30、`all` は全期間）。認証必須ページは未ログインで `/auth/login` へリダイレクトし、`Cache-Control: no-store` を返す。
+- 認証: Discord OAuth2（スコープ `identify guilds.members.read`）。リダイレクトURIは `APP_ORIGIN/auth/callback`。コールバックで `DISCORD_GUILD_ID` のメンバーロールを取得し、`DISCORD_ALLOWED_ROLE_IDS` のいずれかを持つ場合のみセッションを発行（該当なしは403）。`state` は10分、セッションは7日有効の HMAC-SHA256 署名付き HttpOnly Cookie（SameSite=Lax、`APP_ORIGIN` が `https://` で始まる場合は `Secure`）。署名対象に用途（OAuth state / session）を含めてトークンを分離し、セッションのユーザーIDは Discord の数値ID（17〜20桁）のみ受理する。コールバックの成功・失敗時は state Cookie を削除する。
+- 設定検証: `RGA_ANALYTICS_DATABASE_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_ROLE_IDS`, `SESSION_SECRET`, `APP_ORIGIN` の7つがすべて必須。不足時は変数名のみを列挙したエラーで起動失敗する。`DISCORD_ALLOWED_ROLE_IDS` は1つ以上のIDが必要。`SESSION_SECRET` は32文字以上、`APP_ORIGIN` は末尾スラッシュなしの `http(s)` オリジンが必要。値やシークレットはログ・エラーに出力しない。
+- デプロイ: Vercel の Root Directory を `web/` に設定。`web/vercel.json` で全パスを `/api/index` へ rewrite し、`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer`・CSP を付与する。Discord Developer Portal の Redirects に `https://<本番ドメイン>/auth/callback` を追加する。DB接続は可能な限り読み取り専用ロールを使用する。
+
+#### バックフィル（`tools/backfill_activity.py`）
+
+`python -m tools.backfill_activity` で過去履歴を取り込む。`RGA_ANALYTICS_DATABASE_URL` と `RGA_ACTIVITY_GUILD_ID` が未設定なら終了コード1。対象ギルドの閲覧可能なテキストチャンネルとフォーラムのスレッド（アクティブ・アーカイブ済み）を古い順に走査し、活動量の除外チャンネル・スレッドは活動量としてスキップ、`Forbidden`/`HTTPException` のチャンネルはログを残して継続する。除外指定された告知チャンネル本体の告知は取り込む。`messages` / `announcements` は `ON CONFLICT DO NOTHING`、告知チャンネル本体は投稿ごとにリアクションを置き換えるため冪等。バックフィルは `AnalyticsTracker` の strict モード（`raise_on_error=True`）で書き込み失敗を検出し、失敗が1件でもあれば失敗サマリーを表示して終了コード1で終了する（接続・初期化失敗も例外クラス名のみログして終了コード1）。メッセージ本文・ユーザー名はログに出さない。
+
+#### 設定
+
+| キー | ファイル | 既定 | 必須 | 説明 |
+|---|---|---|---|---|
+| `RGA_ANALYTICS_DATABASE_URL` | `.env` | 空 | 機能利用時 | 分析用PostgreSQL（Bot本体とは別DB）の接続文字列。設定時は `RGA_ACTIVITY_GUILD_ID` 必須 |
+| `RGA_ACTIVITY_GUILD_ID` | `.setting` | 空 | 機能利用時 | 分析対象ギルドID（単一） |
+| `RGA_ANNOUNCE_CHANNEL_ID` | `.setting` | 空 | いいえ | 告知チャンネルID。未設定は告知を記録せず `/activity announcements` はエラー |
+| `RGA_ACTIVITY_ROLE_IDS` | `.setting` | 空 | いいえ | `/activity` 実行許可ロールID（カンマ区切り）。空は管理者のみ |
+| `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` | `.setting` | 空 | いいえ | 活動量の対象外チャンネルID（カンマ区切り）。告知チャンネル本体の告知記録には適用しない |
+
+Web ダッシュボード（Vercel 環境変数）: `RGA_ANALYTICS_DATABASE_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_ROLE_IDS`, `SESSION_SECRET`, `APP_ORIGIN`（すべて必須）。
+
+#### テスト
+
+- Python: `tests/test_analytics.py`（純粋関数）、`tests/test_analytics_tracker.py`（記録対象の判定と例外隔離）、`tests/test_activity_commands.py`（コマンドの権限・引数・埋め込み）、`tests/test_backfill_activity.py`（バックフィル走査・冪等・設定無効時・書き込み失敗時の終了コード1）、`tests/test_analytics_database.py`（PostgreSQL接続テスト。`RGA_TEST_ANALYTICS_DATABASE_URL` 未設定時はスキップ）、`tests/test_config.py`（分析設定の読み込み）。
+- Web: `web/src/*.test.ts`（`npm test` = vitest run、`npm run typecheck` = tsc --noEmit）。
+
 ## 4. コマンド設計
 
 | コマンド | 用途 | 対象 |
@@ -327,6 +412,10 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 | `/rga help` | コマンドの説明 | 全利用者 |
 | `/rga failures` | 失敗した送信の一覧 | 管理者・運営 |
 | `/rga retry` | 失敗した送信の再試行 | 管理者・運営 |
+| `/activity summary` | 期間内の活動サマリー（常連数・最多日を含む） | `RGA_ACTIVITY_ROLE_IDS` または管理者 |
+| `/activity day` | 指定日（JST）の活動と告知一覧 | 同上 |
+| `/activity regulars` | 常連一覧 | 同上 |
+| `/activity announcements` | 告知とリアクションの一覧 | 同上 |
 
 チケットの作成・クローズなどはTicket Toolの機能を利用する。RGA Assistantはチケット管理用のコマンドを独自実装しない。運営向けの確認・再処理は `/rga failures`（一覧）と `/rga retry`（再試行）で行い、Discord外からはCLI（`python -m tools.retry`）でも実行できる。実行権限は管理者または `RGA_LECTURE_ROLE_IDS` のロール保持者とする。
 
@@ -383,17 +472,23 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 
 機能追加の影響範囲を限定しつつ運用しやすさを優先し、現行実装はフラットなモジュール
 構成を採用する。`main.py`（Bot本体・チケットリマインダー）、`lecture.py`
-（講義スケジュール）、`database.py`（PostgreSQLアクセス）、`config.py`（設定）、
-`embeds.py`（埋め込み表示の共通定義）に責務を分ける。
+（講義スケジュール）、`analytics.py`（活動分析の記録・コマンド）、
+`analytics_database.py`（分析用DBアクセス）、`database.py`（PostgreSQLアクセス）、
+`config.py`（設定）、`embeds.py`（埋め込み表示の共通定義）に責務を分ける。
+Webダッシュボードは `web/` に独立した Node.js プロジェクト（Hono + Vercel Functions +
+Neon）として配置する。
 
 ```text
 rga-assistant/
 ├── main.py            # エントリポイント、チケットリマインダー
 ├── lecture.py         # 講義スケジュール機能
+├── analytics.py       # 活動分析の記録・/activity コマンド
+├── analytics_database.py  # 分析用DB（別接続）アクセス層
 ├── embeds.py          # 埋め込み(Embed)と色の共通定義
 ├── config.py          # 環境変数の読み込み
 ├── database.py        # PostgreSQLアクセス層
-├── tools/             # 運用CLI（retry / purge / migrate_sqlite）
+├── tools/             # 運用CLI（retry / purge / migrate_sqlite / backfill_activity）
+├── web/               # 運営向けWebダッシュボード（Hono + Vercel Functions + Neon）
 ├── deploy/            # systemdユニット
 ├── tests/
 ├── .env.example
@@ -499,7 +594,16 @@ READMEには以下を記載する。
   チャンク抽出→統合の2段階 Gemini 呼び出し
 - 投稿済み議事録は `meeting_logs` テーブルに記録（`tools/purge` の対象外）
 
-### Phase 7：運用改善
+### Phase 7：活動分析・告知反応分析（実装済み）
+
+- 分析用の別PostgreSQL（Neon等）にメッセージメタデータ・ユーザー表示名・告知抜粋・人間のリアクションを保存（本文は保存しない）
+- `/activity` コマンド（`summary` / `day` / `regulars` / `announcements`）でサマリー・日別活動・常連・告知反応を表示
+- 常連は直近30日（JST）で10日以上発言したユーザー、平均間隔は `30 ÷ 発言日数`（小数第1位）
+- 告知はアナウンスチャンネル本体のみ（スレッド除外、Bot・Webhook投稿も告知には含め、リアクションは人間のみ）
+- 過去履歴の冪等バックフィルCLI（`python -m tools.backfill_activity`）
+- `web/` に運営向けWebダッシュボード（Hono + Vercel Functions + Neon、Discord OAuth2 とロール制限）
+
+### Phase 8：運用改善
 
 - 利用状況の確認
 - 運営からのフィードバック収集
