@@ -1,14 +1,14 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { formatNumber, type PeriodKey } from "../analytics";
-import type { DailyData } from "../types";
+import { formatNumber, type PeriodKey } from "../analytics.js";
+import type { DailyData } from "../types.js";
 import {
   PERIOD_LABELS,
   formatDateLabel,
   pageLayout,
   rangeSubtitle,
-} from "./layout";
+} from "./layout.js";
 
 export function renderDailyPage(
   data: DailyData,

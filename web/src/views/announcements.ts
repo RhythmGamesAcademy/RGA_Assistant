@@ -1,14 +1,14 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { formatNumber, jstDateTime, type PeriodKey } from "../analytics";
-import type { AnnouncementItem, AnnouncementsData } from "../types";
+import { formatNumber, jstDateTime, type PeriodKey } from "../analytics.js";
+import type { AnnouncementItem, AnnouncementsData } from "../types.js";
 import {
   PERIOD_LABELS,
   pageLayout,
   rangeSubtitle,
   safeDiscordUrl,
-} from "./layout";
+} from "./layout.js";
 
 type SortKey = "newest" | "reactions";
 

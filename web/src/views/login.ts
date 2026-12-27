@@ -1,7 +1,7 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { DOCUMENT_STYLES } from "./layout";
+import { DOCUMENT_STYLES } from "./layout.js";
 
 export function renderLoginPage(
   errorMessage?: string,

@@ -1,9 +1,9 @@
 import { neon } from "@neondatabase/serverless";
 import { handle } from "hono/vercel";
 
-import { createApp } from "../src/app";
-import { loadWebConfig } from "../src/config";
-import { createNeonDataSource } from "../src/db";
+import { createApp } from "../src/app.js";
+import { loadWebConfig } from "../src/config.js";
+import { createNeonDataSource } from "../src/db.js";
 
 const config = loadWebConfig(process.env);
 const sql = neon(config.databaseUrl);

@@ -1,8 +1,8 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { formatNumber, jstDateTime, type PeriodKey } from "../analytics";
-import type { DailyPoint, OverviewData } from "../types";
+import { formatNumber, jstDateTime, type PeriodKey } from "../analytics.js";
+import type { DailyPoint, OverviewData } from "../types.js";
 import {
   BUCKET_LABELS,
   PERIOD_LABELS,
@@ -14,8 +14,8 @@ import {
   pageLayout,
   periodLabel,
   rangeSubtitle,
-} from "./layout";
-import { renderRegularTable } from "./regulars";
+} from "./layout.js";
+import { renderRegularTable } from "./regulars.js";
 
 const OVERVIEW_REGULARS_LIMIT = 10;
 const OVERVIEW_LATEST_LIMIT = 5;

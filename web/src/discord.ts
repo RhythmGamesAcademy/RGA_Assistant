@@ -1,4 +1,4 @@
-import type { WebConfig } from "./config";
+import type { WebConfig } from "./config.js";
 
 const DISCORD_API_BASE = "https://discord.com/api/v10";
 const TOKEN_URL = `${DISCORD_API_BASE}/oauth2/token`;

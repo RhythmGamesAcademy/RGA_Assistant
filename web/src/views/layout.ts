@@ -1,7 +1,7 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import type { DateRange, PeriodKey } from "../analytics";
+import type { DateRange, PeriodKey } from "../analytics.js";
 
 export type ActivePage = "overview" | "announcements" | "regulars" | "daily";
 

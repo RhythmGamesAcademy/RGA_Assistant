@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-import type { WebConfig } from "./config";
+import type { WebConfig } from "./config.js";
 
 export const SESSION_COOKIE = "rga_session";
 export const STATE_COOKIE = "rga_oauth_state";

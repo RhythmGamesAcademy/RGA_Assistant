@@ -1,14 +1,14 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { formatNumber } from "../analytics";
-import type { RegularItem, RegularsData } from "../types";
+import { formatNumber } from "../analytics.js";
+import type { RegularItem, RegularsData } from "../types.js";
 import {
   activeDaysPercent,
   formatIntervalDays,
   initialOf,
   pageLayout,
-} from "./layout";
+} from "./layout.js";
 
 export function renderRegularTable(
   regulars: readonly RegularItem[],

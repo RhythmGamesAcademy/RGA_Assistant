@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 
-import { parsePeriod, resolveRange } from "./analytics";
+import { parsePeriod, resolveRange } from "./analytics.js";
 import {
   SESSION_COOKIE,
   STATE_COOKIE,
@@ -9,20 +9,20 @@ import {
   hasAllowedRole,
   signTimed,
   verifyTimed,
-} from "./auth";
-import type { WebConfig } from "./config";
+} from "./auth.js";
+import type { WebConfig } from "./config.js";
 import {
   OAuthError,
   exchangeCode,
   fetchCurrentUser,
   fetchGuildMemberRoles,
-} from "./discord";
-import type { DataSource } from "./types";
-import { renderAnnouncementsPage } from "./views/announcements";
-import { renderDailyPage } from "./views/daily";
-import { renderLoginPage } from "./views/login";
-import { renderOverviewPage } from "./views/overview";
-import { renderRegularsPage } from "./views/regulars";
+} from "./discord.js";
+import type { DataSource } from "./types.js";
+import { renderAnnouncementsPage } from "./views/announcements.js";
+import { renderDailyPage } from "./views/daily.js";
+import { renderLoginPage } from "./views/login.js";
+import { renderOverviewPage } from "./views/overview.js";
+import { renderRegularsPage } from "./views/regulars.js";
 
 export interface AppDeps {
   config: WebConfig;

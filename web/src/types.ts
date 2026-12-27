@@ -1,6 +1,6 @@
 import type { NeonQueryFunction } from "@neondatabase/serverless";
 
-import type { DateRange, HeatmapCell } from "./analytics";
+import type { DateRange, HeatmapCell } from "./analytics.js";
 
 export type Sql = NeonQueryFunction<false, false>;
 

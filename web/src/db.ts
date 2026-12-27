@@ -4,8 +4,8 @@ import {
   buildHeatmap,
   jstDateTime,
   jstDateString,
-} from "./analytics";
-import type { DateRange } from "./analytics";
+} from "./analytics.js";
+import type { DateRange } from "./analytics.js";
 import type {
   AnnouncementItem,
   AnnouncementsData,
@@ -16,7 +16,7 @@ import type {
   RegularItem,
   RegularsData,
   Sql,
-} from "./types";
+} from "./types.js";
 
 const REGULAR_WINDOW_DAYS = 30;
 const REGULAR_MIN_ACTIVE_DAYS = 10;
