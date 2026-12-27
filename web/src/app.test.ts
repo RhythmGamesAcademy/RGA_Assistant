@@ -6,7 +6,7 @@ import {
   signTimed,
   verifyTimed,
 } from "./auth";
-import { buildHeatmap } from "./analytics";
+import { buildActivityHeatmap } from "./analytics";
 import type { DateRange } from "./analytics";
 import { createApp, type AppDeps } from "./app";
 import type { WebConfig } from "./config";
@@ -14,8 +14,9 @@ import type {
   AnnouncementsData,
   DailyData,
   DataSource,
+  EventsData,
   OverviewData,
-  RegularsData,
+  RankingData,
 } from "./types";
 
 const FIXED_NOW = new Date("2026-12-26T03:00:00.000Z");
@@ -40,8 +41,19 @@ const FAKE_DB_ERROR_DETAIL = "fake-db-error-detail-secret";
 
 interface RecordedCalls {
   overview: { guildId: string; range: DateRange; now?: Date }[];
-  announcements: { guildId: string; range: DateRange; sort: string }[];
-  regulars: { guildId: string; now: Date }[];
+  announcements: {
+    guildId: string;
+    range: DateRange;
+    sort: string;
+    language: string;
+  }[];
+  events: {
+    guildId: string;
+    range: DateRange;
+    sort: string;
+    language: string;
+  }[];
+  ranking: { guildId: string; range: DateRange }[];
   daily: { guildId: string; range: DateRange }[];
 }
 
@@ -50,13 +62,12 @@ function makeOverview(range: DateRange): OverviewData {
     range,
     messageCount: 10,
     activeUsers: 3,
+    averageMessagesPerDay: null,
     topDay: null,
     announcementCount: 0,
-    averageReactionCount: null,
     daily: [],
-    regularCount: 0,
-    regulars: [],
-    heatmap: buildHeatmap([]),
+    ranking: [],
+    heatmap: buildActivityHeatmap([], []),
     bestSlot: null,
     latestAnnouncements: [],
   };
@@ -66,7 +77,8 @@ function makeSource(): { source: DataSource; calls: RecordedCalls } {
   const calls: RecordedCalls = {
     overview: [],
     announcements: [],
-    regulars: [],
+    events: [],
+    ranking: [],
     daily: [],
   };
   const source: DataSource = {
@@ -74,13 +86,27 @@ function makeSource(): { source: DataSource; calls: RecordedCalls } {
       calls.overview.push({ guildId, range, now });
       return makeOverview(range);
     },
-    async announcements(guildId, range, sort): Promise<AnnouncementsData> {
-      calls.announcements.push({ guildId, range, sort });
-      return { range, sort, announcements: [] };
+    async announcements(
+      guildId,
+      range,
+      sort,
+      language,
+    ): Promise<AnnouncementsData> {
+      calls.announcements.push({ guildId, range, sort, language });
+      return { range, sort, language, announcements: [] };
     },
-    async regulars(guildId, now): Promise<RegularsData> {
-      calls.regulars.push({ guildId, now });
-      return { regularCount: 0, regulars: [] };
+    async events(
+      guildId,
+      range,
+      sort,
+      language,
+    ): Promise<EventsData> {
+      calls.events.push({ guildId, range, sort, language });
+      return { range, sort, language, events: [] };
+    },
+    async ranking(guildId, range): Promise<RankingData> {
+      calls.ranking.push({ guildId, range });
+      return { range, ranking: [] };
     },
     async daily(guildId, range): Promise<DailyData> {
       calls.daily.push({ guildId, range });
@@ -229,13 +255,20 @@ describe("GET /healthz", () => {
     expect(await res.text()).toBe("ok");
     expect(calls.overview).toHaveLength(0);
     expect(calls.announcements).toHaveLength(0);
-    expect(calls.regulars).toHaveLength(0);
+    expect(calls.events).toHaveLength(0);
+    expect(calls.ranking).toHaveLength(0);
     expect(calls.daily).toHaveLength(0);
   });
 });
 
 describe("認証ガード", () => {
-  for (const path of ["/", "/announcements", "/regulars", "/daily"]) {
+  for (const path of [
+    "/",
+    "/announcements",
+    "/events",
+    "/ranking",
+    "/daily",
+  ]) {
     it(`未ログインの ${path} は /auth/login へ 302`, async () => {
       const { app, calls } = setup();
       const res = await app.request(`http://localhost${path}`);
@@ -244,7 +277,8 @@ describe("認証ガード", () => {
       expect(res.headers.get("cache-control")).toBe("no-store");
       expect(calls.overview).toHaveLength(0);
       expect(calls.announcements).toHaveLength(0);
-      expect(calls.regulars).toHaveLength(0);
+      expect(calls.events).toHaveLength(0);
+      expect(calls.ranking).toHaveLength(0);
       expect(calls.daily).toHaveLength(0);
     });
   }
@@ -683,7 +717,7 @@ describe("ログイン済みページ", () => {
     });
   });
 
-  it("GET /?days=all は startDate なしの全期間を source に渡す", async () => {
+  it("GET /?days=all は 2026-08-12 開始の全期間を source に渡す", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
     const res = await app.request("http://localhost/?days=all", {
@@ -692,7 +726,7 @@ describe("ログイン済みページ", () => {
     expect(res.status).toBe(200);
     expect(calls.overview[0].range).toEqual({
       key: "all",
-      startDate: null,
+      startDate: "2026-08-12",
       endDate: "2026-12-26",
     });
   });
@@ -716,14 +750,15 @@ describe("ログイン済みページ", () => {
         endDate: "2026-12-26",
       },
       sort: "newest",
+      language: "ja",
     });
   });
 
-  it("GET /announcements?days=7&sort=reactions は range と sort を渡す", async () => {
+  it("GET /announcements?days=7&sort=reactions&lang=en は range・sort・言語を渡す", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
     const res = await app.request(
-      "http://localhost/announcements?days=7&sort=reactions",
+      "http://localhost/announcements?days=7&sort=reactions&lang=en",
       {
         headers: { Cookie: cookieHeader(name, value) },
       },
@@ -738,14 +773,15 @@ describe("ログイン済みページ", () => {
         endDate: "2026-12-26",
       },
       sort: "reactions",
+      language: "en",
     });
   });
 
-  it("不正な days / sort は既定値にフォールバックする", async () => {
+  it("不正な days / sort / lang は既定値にフォールバックする", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
     const res = await app.request(
-      "http://localhost/announcements?days=999&sort=unknown",
+      "http://localhost/announcements?days=999&sort=unknown&lang=fr",
       {
         headers: { Cookie: cookieHeader(name, value) },
       },
@@ -753,22 +789,80 @@ describe("ログイン済みページ", () => {
     expect(res.status).toBe(200);
     expect(calls.announcements[0].range.key).toBe("30");
     expect(calls.announcements[0].sort).toBe("newest");
+    expect(calls.announcements[0].language).toBe("ja");
   });
 
-  it("GET /regulars は 200 で固定 now を source に渡す", async () => {
+  it("GET /events は 200 で既定 newest・30 日・ja を渡し、days・sort・lang も反映する", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
-    const res = await app.request("http://localhost/regulars", {
+    const res = await app.request("http://localhost/events", {
       headers: { Cookie: cookieHeader(name, value) },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     const body = await res.text();
-    expect(body).toContain("常連");
-    expect(calls.regulars).toHaveLength(1);
-    expect(calls.regulars[0].guildId).toBe(config.discordGuildId);
-    expect(calls.regulars[0].now).toBeInstanceOf(Date);
-    expect(calls.regulars[0].now.getTime()).toBe(FIXED_NOW.getTime());
+    expect(body).toContain("イベント告知");
+    expect(calls.events).toHaveLength(1);
+    expect(calls.events[0]).toEqual({
+      guildId: config.discordGuildId,
+      range: {
+        key: "30",
+        startDate: "2026-11-27",
+        endDate: "2026-12-26",
+      },
+      sort: "newest",
+      language: "ja",
+    });
+
+    const resFiltered = await app.request(
+      "http://localhost/events?days=7&sort=reactions&lang=en",
+      {
+        headers: { Cookie: cookieHeader(name, value) },
+      },
+    );
+    expect(resFiltered.status).toBe(200);
+    expect(calls.events[1]).toEqual({
+      guildId: config.discordGuildId,
+      range: {
+        key: "7",
+        startDate: "2026-12-20",
+        endDate: "2026-12-26",
+      },
+      sort: "reactions",
+      language: "en",
+    });
+  });
+
+  it("GET /ranking は 200 で期間範囲を source に渡し、days=7 も反映する", async () => {
+    const { app, calls } = setup();
+    const [name, value] = sessionCookie();
+    const res = await app.request("http://localhost/ranking", {
+      headers: { Cookie: cookieHeader(name, value) },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = await res.text();
+    expect(body).toContain("発言数ランキング");
+    expect(calls.ranking).toEqual([
+      {
+        guildId: config.discordGuildId,
+        range: {
+          key: "30",
+          startDate: "2026-11-27",
+          endDate: "2026-12-26",
+        },
+      },
+    ]);
+
+    const res7 = await app.request("http://localhost/ranking?days=7", {
+      headers: { Cookie: cookieHeader(name, value) },
+    });
+    expect(res7.status).toBe(200);
+    expect(calls.ranking[1].range).toEqual({
+      key: "7",
+      startDate: "2026-12-20",
+      endDate: "2026-12-26",
+    });
   });
 
   it("GET /daily は 200 で既定 30 日範囲を渡し、days=90 も渡せる", async () => {

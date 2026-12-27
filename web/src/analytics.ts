@@ -1,5 +1,7 @@
 export type PeriodKey = "7" | "30" | "90" | "all";
 
+export type AnnouncementLanguage = "ja" | "en";
+
 export interface DateRange {
   key: PeriodKey;
   startDate: string | null;
@@ -13,10 +15,12 @@ export interface HeatmapCell {
   count: number;
 }
 
+/** Activity analytics aggregation starts at 2026-08-12 00:00 JST. */
+export const ANALYTICS_START_DATE = "2026-08-12";
+
 const PERIOD_KEYS: readonly PeriodKey[] = ["7", "30", "90", "all"];
 const HEATMAP_WEEKDAYS = 7;
 const HEATMAP_BUCKETS = 8;
-const HOURS_PER_BUCKET = 3;
 const JST_TIME_ZONE = "Asia/Tokyo";
 
 const jstFormatter = new Intl.DateTimeFormat("en-US", {
@@ -106,58 +110,83 @@ export function parsePeriod(
 
 /**
  * Resolve a period into a JST date range. The end date is JST today and the
- * start date is `days - 1` days earlier; `all` has no start date.
+ * start date is `days - 1` days earlier; `all` starts at the analytics
+ * aggregation start date. Every period is clamped to that start date.
  */
 export function resolveRange(key: PeriodKey, now: Date): DateRange {
   const endDate = jstDateString(now);
   if (key === "all") {
-    return { key, startDate: null, endDate };
+    return { key, startDate: ANALYTICS_START_DATE, endDate };
   }
   const [year, month, day] = endDate.split("-").map(Number);
   const start = new Date(Date.UTC(year, month - 1, day - (Number(key) - 1)));
+  const startDate = formatDateParts(
+    start.getUTCFullYear(),
+    start.getUTCMonth() + 1,
+    start.getUTCDate(),
+  );
   return {
     key,
-    startDate: formatDateParts(
-      start.getUTCFullYear(),
-      start.getUTCMonth() + 1,
-      start.getUTCDate(),
-    ),
+    startDate:
+      startDate < ANALYTICS_START_DATE ? ANALYTICS_START_DATE : startDate,
     endDate,
   };
 }
 
-/** Return 30 / activeDays rounded to one decimal, or null for non-positive input. */
-export function averageIntervalDays(activeDays: number): number | null {
-  if (!Number.isFinite(activeDays) || activeDays <= 0) {
-    return null;
-  }
-  return Math.round((30 / activeDays) * 10) / 10;
+/** Parse a language query value, defaulting to Japanese. */
+export function parseLanguage(
+  value: string | undefined,
+): AnnouncementLanguage {
+  return value === "en" ? "en" : "ja";
+}
+
+/** Weekday index of a JST date string (YYYY-MM-DD): Monday=0 .. Sunday=6. */
+export function weekdayIndex(date: string): number {
+  const [year, month, day] = date.split("-").map(Number);
+  return (new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 6) % 7;
+}
+
+export interface ActivityBucketCount {
+  weekday: number;
+  bucket: number;
+  count: number;
 }
 
 /**
- * Aggregate announcement reaction averages into 7 weekday rows (Monday=0)
- * by 8 three-hour JST buckets (0-3 ... 21-24). Empty cells have average null.
+ * Aggregate message counts into 7 weekday rows (Monday=0) by 8 three-hour JST
+ * buckets. Each cell's average is messages per occurrence of that weekday in
+ * the supplied JST dates; cells for weekdays absent from the dates are null.
  */
-export function buildHeatmap(
-  announcements: { postedAt: string; reactionCount: number }[],
+export function buildActivityHeatmap(
+  counts: readonly ActivityBucketCount[],
+  dates: readonly string[],
 ): HeatmapCell[][] {
   const sums = Array.from({ length: HEATMAP_WEEKDAYS }, () =>
     new Array<number>(HEATMAP_BUCKETS).fill(0),
   );
-  const counts = Array.from({ length: HEATMAP_WEEKDAYS }, () =>
-    new Array<number>(HEATMAP_BUCKETS).fill(0),
-  );
+  const dayCounts = new Array<number>(HEATMAP_WEEKDAYS).fill(0);
 
-  for (const announcement of announcements) {
-    const { weekday, hour } = jstDateTime(announcement.postedAt);
-    const bucket = Math.floor(hour / HOURS_PER_BUCKET);
-    sums[weekday][bucket] += announcement.reactionCount;
-    counts[weekday][bucket] += 1;
+  for (const date of dates) {
+    dayCounts[weekdayIndex(date)] += 1;
+  }
+  for (const entry of counts) {
+    if (
+      !Number.isInteger(entry.weekday) ||
+      entry.weekday < 0 ||
+      entry.weekday >= HEATMAP_WEEKDAYS ||
+      !Number.isInteger(entry.bucket) ||
+      entry.bucket < 0 ||
+      entry.bucket >= HEATMAP_BUCKETS ||
+      !Number.isFinite(entry.count)
+    ) {
+      continue;
+    }
+    sums[entry.weekday][entry.bucket] += entry.count;
   }
 
   return sums.map((row, weekday) =>
     row.map((sum, bucket) => {
-      const count = counts[weekday][bucket];
+      const count = dayCounts[weekday];
       return {
         weekday,
         bucket,

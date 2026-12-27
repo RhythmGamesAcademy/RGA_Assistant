@@ -32,21 +32,26 @@ cogs, or service layers.
   `success_embed`. Every bot message/response is an embed; only the operations
   mention is plain `content`.
 - `analytics.py` — Phase 7 activity analytics: pure helpers (JST date
-  conversion, `make_excerpt`, `average_interval_days` half-up via
-  `Decimal(ROUND_HALF_UP)`, emoji keys, `has_activity_permission`,
-  activity-only channel/thread exclusion, embed builders), `ActivityCommands`
-  (`/activity` group), and `AnalyticsTracker` (writes
-  messages/users/announcements/reactions to the analytics DB; all public
-  methods catch and log exceptions so analytics failures never break existing
-  features — backfill opts into strict re-raise via `raise_on_error=True`).
+  conversion, `make_excerpt`, emoji keys, `has_activity_permission`,
+  activity-only channel/thread exclusion, announcement kind/language
+  resolution, embed builders), `ActivityCommands`
+  (`/activity` group: `summary` / `day` / `ranking` / `announcements`), and
+  `AnalyticsTracker` (writes messages/users/announcements/reactions to the
+  analytics DB; all public methods catch and log exceptions so analytics
+  failures never break existing features — backfill opts into strict re-raise
+  via `raise_on_error=True`).
 - `analytics_database.py` — `AnalyticsDatabase`: separate-database PostgreSQL
   access layer for activity analytics (`initialize()` creates `messages`,
-  `users`, `announcements`, `announcement_reactions` and indexes; all reads
-  aggregate in JST). Separate connection pool from `database.py`.
+  `users` with optional `avatar_url`, `announcements` with `kind`/`language`,
+  `announcement_reactions`, and indexes; all reads aggregate in JST;
+  announcements merge consecutive same-channel posts within 1 hour and support
+  language filtering;
+  `fetch_message_ranking` for message-count rankings). Separate connection
+  pool from `database.py`.
 - `web/` — Node.js web dashboard (Hono + Vercel Functions + Neon serverless):
   `web/src/app.ts` routes, `auth.ts` OAuth2 state/session HMAC + role check,
   `discord.ts` Discord OAuth2/API calls, `config.ts` env validation,
-  `db.ts`/`analytics.ts` SELECT aggregation + JST heatmap, `views/*.ts`
+  `db.ts`/`analytics.ts` SELECT aggregation + JST activity heatmap, `views/*.ts`
   pages, `api/index.ts` Vercel entry, `api/dev.ts` local dev server
   (`PORT` default 3000). Env vars in `web/.env.example` (do not read
   `web/.env.local`).
@@ -167,15 +172,30 @@ fail if run from another directory.
 - Activity analytics (Phase 7): enabled only when `RGA_ANALYTICS_DATABASE_URL`
   (in `.env`, separate analytics PostgreSQL/Neon DB — never the bot's main DB)
   **and** `RGA_ACTIVITY_GUILD_ID` (`.setting`) are both set; URL without guild
-  ID is a startup config error. `RGA_ANNOUNCE_CHANNEL_ID` (unset = no
-  announcement recording, `/activity announcements` errors, `/activity day`
-  shows no announcements), `RGA_ACTIVITY_ROLE_IDS` (comma-separated; empty =
-  administrators only), `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` (comma-separated;
-  excludes channels and their child threads from activity only — announcement
-  channel body announcements/reactions/deletes/startup sync and backfill still
-  work when that channel is excluded). Target guild is fixed by
-  `RGA_ACTIVITY_GUILD_ID`; `/activity` is only registered when analytics is
-  enabled and rejects other guilds/DMs.
+  ID is a startup config error. `RGA_ANNOUNCE_CHANNEL_IDS` (comma-separated;
+  legacy `RGA_ANNOUNCE_CHANNEL_ID` still read; empty = no announcement
+  recording, `/activity announcements` errors, `/activity day` shows no
+  announcements) and `RGA_EVENT_CHANNEL_IDS` (comma-separated; event
+  announcements recorded with `kind='event'`, must not overlap announce
+  channels, shown only on Web `/events`, stored separately from regular
+  announcement counts/daily/`/activity`), `RGA_ENGLISH_CHANNEL_IDS`
+  (comma-separated; announcement/event channels recorded with `language='en'`,
+  all others default `language='ja'`; Web announcement/event tabs filter by
+  language), `RGA_ACTIVITY_ROLE_IDS`
+  (comma-separated; empty = administrators only),
+  `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` (comma-separated; merged with built-in
+  defaults for staff/lecturer/ticket-private channels such as 運営内,
+  Lecturer's Room, 講師審査/講義審査, 研究棟, meeting-log, records, private
+  stage/ゼミ channels; excludes channels and their child threads from activity
+  only — announcement/event channel body announcements/reactions/deletes/
+  startup sync and backfill still work when that channel is excluded),
+  `RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES` (comma-separated channel-name
+  prefixes, default `ticket-,closed-`, checked case-insensitively against the
+  channel and thread parent name). Bot/webhook authors are excluded from
+  activity (messages, ranking, avatars) while still recorded as announcements.
+  Target guild is fixed by `RGA_ACTIVITY_GUILD_ID`;
+  `/activity` is only registered when analytics is enabled and rejects other
+  guilds/DMs.
 - Web dashboard env vars (Vercel / `web/.env.example`, all 7 required):
   `RGA_ANALYTICS_DATABASE_URL` (use a read-only DB role where possible),
   `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`,
@@ -338,29 +358,52 @@ fail if run from another directory.
   (whitespace collapsed, `…` on truncation). Activity counts only normal human
   messages (`default` / `reply` / `thread_starter_message`; bots and webhooks
   excluded) in `RGA_ACTIVITY_GUILD_ID`, in non-excluded channels for activity
-  only (excluded parent also excludes child threads). Announcements record ONLY top-level
-  messages in the `RGA_ANNOUNCE_CHANNEL_ID` channel body (threads under it are
-  activity, not announcements) — bot/webhook posts ARE included as
-  announcements; an excluded announcement-channel body still records
+  only (excluded parent also excludes child threads). Announcements record ONLY
+  top-level messages in the `RGA_ANNOUNCE_CHANNEL_IDS` / `RGA_EVENT_CHANNEL_IDS`
+  channel bodies (threads under them are activity, not announcements) with
+  `kind='announcement'` / `kind='event'`; bot/webhook posts ARE included as
+  announcements; an excluded announcement/event-channel body still records
   announcements/reactions/deletes (exclusion applies only to activity);
-  reactions are recorded only for non-bot humans on that
-  channel body (`emoji` key is the unicode char or `name:id` for custom
-  emoji). Raw events: `on_raw_reaction_add/remove`, `on_raw_message_delete`
+  reactions are recorded only for non-bot humans on those channel bodies
+  (`emoji` key is the unicode char or `name:id` for custom emoji). Announcements
+  also store `language` (`ja` default, `en` for `RGA_ENGLISH_CHANNEL_IDS`);
+  reads merge consecutive posts in the same channel within 1 hour and sum
+  reaction_count, distinct reactors, and emoji tallies across the group.
+  The primary reaction metric is the number of unique reactors
+  (`unique_reactors`, distinct users across the group even when one user adds
+  multiple emoji); `reaction_count` is the cumulative reaction-row count and
+  reactions sort uses `unique_reactors DESC, reaction_count DESC`.
+  Web overview, daily, `/announcements` and `/activity` filter
+  `kind='announcement'`; `/events` filters `kind='event'`. Web `/announcements`
+  and `/events` accept `lang=ja|en` (default `ja`). Raw events: `on_raw_reaction_add/remove`, `on_raw_message_delete`
   (sets `announcements.deleted_at`; deleted announcements are excluded from
   lists/counts), `on_member_update` (display-name refresh). `on_ready` syncs
   announcements (and their reactions) from the last 30 days (max 1000 messages);
   `online` message processing runs existing ticket/application handling first
   and analytics afterward in `finally`. Tracker failures are caught and logged
-  and never break existing bot features. All day boundaries are JST; a
-  **regular** is a user with >=10 distinct active JST days in the last 30 days
-  (today inclusive, `today-29..today`); average interval = `30 / active_days`
-  rounded half-up (not banker's rounding) to one decimal (`null`/`-` when 0).
+  and never break existing bot features. All day boundaries are JST and
+  aggregation starts at 2026-08-12 00:00 JST (`ANALYTICS_START_AT` /
+  `ANALYTICS_START_DATE`; tracker, startup sync, and backfill skip earlier
+  messages, and all queries clamp the start to it; Web `all` spans
+  2026-08-12..today and fixed periods are clamped to the same cutoff).
+  `/activity ranking` lists users by message count over the requested days.
+  Web overview shows total messages, active users, average messages/day,
+  busiest weekday×3h slot, activity heatmap (weekday×3h average messages per
+  day), top-10 message ranking with Discord avatars, and latest announcements;
+  `/regulars` was removed and `/ranking` provides period-based message-count
+  ranking with avatars (falls back to the display-name initial). The Web CSP
+  allows Discord CDN images via `img-src`.
   `tools/backfill_activity.py` uses strict tracker calls and exits 1 on any
   DB write failure (with failure summary) as well as disabled config/guild/
   connection/init failures; it is idempotent and covers text channels + forum
   active/archived threads.
 - Web dashboard (`web/`): all 7 env vars required (fail fast listing names
-  only); OAuth2 scope `identify guilds.members.read`, redirect URI
+  only); inline CSS only with a dark default and `data-theme="light"` variable
+  overrides; a `localStorage` (`rga-theme`) toggle script restores the saved or
+  system theme before paint. `web/vercel.json` CSP `script-src` carries the
+  SHA-256 hashes of those two inline scripts — update them if the scripts
+  change (views tests enforce the hashes). OAuth2 scope
+  `identify guilds.members.read`, redirect URI
   `<APP_ORIGIN>/auth/callback`, guild member roles checked against
   `DISCORD_ALLOWED_ROLE_IDS` (403 when no match); session is an HMAC-SHA256
   signed HttpOnly SameSite=Lax cookie valid 7 days (`Secure` when `APP_ORIGIN`
@@ -369,9 +412,10 @@ fail if run from another directory.
   as the other; session payload is the Discord numeric user ID (17-20 digits)
   validated on read; failed callback paths also clear the state cookie. Routes `/healthz`
   (unauthenticated `ok`), `/auth/login`, `/auth/callback`, `POST /auth/logout`,
-  `/`, `/announcements`, `/regulars`, `/daily` (auth pages redirect to
+  `/`, `/announcements`, `/events`, `/ranking`, `/daily` (auth pages redirect to
   `/auth/login` and send `Cache-Control: no-store`; period `days=7|30|90|all`,
-  default 30). Never log env values, tokens, or client secrets. `web/` is its
+  default 30; `/announcements` and `/events` also accept `lang=ja|en`, default
+  `ja`). Never log env values, tokens, or client secrets. `web/` is its
   own Node project; do not read `web/.env.local`.
 - Commands are global-synced in `setup_hook`; invites need the
   `applications.commands` scope.

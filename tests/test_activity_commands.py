@@ -9,9 +9,10 @@ from analytics import (
     ActivityCommands,
     build_announcements_embed,
     build_day_embed,
-    build_regulars_embed,
+    build_ranking_embed,
     build_summary_embed,
 )
+from analytics_database import ANALYTICS_START_DATE
 
 
 def embed_text(embed: discord.Embed) -> str:
@@ -45,7 +46,7 @@ def make_announcement(**overrides) -> dict:
 
 
 class SummaryEmbedTests(unittest.TestCase):
-    def test_contains_totals_regulars_and_top_day(self) -> None:
+    def test_contains_totals_and_top_day(self) -> None:
         embed = build_summary_embed(
             "直近30日（2026-11-27〜2026-12-26）",
             {
@@ -54,16 +55,14 @@ class SummaryEmbedTests(unittest.TestCase):
                 "top_day": date(2026, 12, 20),
                 "top_day_message_count": 88,
             },
-            7,
         )
         text = embed_text(embed)
         self.assertIn("直近30日（2026-11-27〜2026-12-26）", text)
         self.assertIn("1234", text)
         self.assertIn("42", text)
-        self.assertIn("7", text)
         self.assertIn("2026-12-20", text)
         self.assertIn("88", text)
-        self.assertIn("常連", text)
+        self.assertNotIn("常連", text)
 
     def test_empty_summary_does_not_raise_and_says_no_data(self) -> None:
         embed = build_summary_embed(
@@ -74,7 +73,6 @@ class SummaryEmbedTests(unittest.TestCase):
                 "top_day": None,
                 "top_day_message_count": 0,
             },
-            0,
         )
         text = embed_text(embed)
         self.assertIn("ありません", text)
@@ -95,8 +93,8 @@ class DayEmbedTests(unittest.TestCase):
         self.assertIn("17", text)
         self.assertIn("広報太郎", text)
         self.assertIn("合宿の告知です", text)
-        self.assertIn("5件", text)
-        self.assertIn("ユニーク3人", text)
+        self.assertIn("延べ5件", text)
+        self.assertIn("リアクションした人数: 3人", text)
         self.assertIn("👍 3", text)
         self.assertIn("00:17", text)
         self.assertIn(
@@ -116,36 +114,34 @@ class DayEmbedTests(unittest.TestCase):
         self.assertIn("0", text)
 
 
-class RegularsEmbedTests(unittest.TestCase):
-    def test_lists_regulars_with_interval_estimate(self) -> None:
-        embed = build_regulars_embed(
+class RankingEmbedTests(unittest.TestCase):
+    def test_lists_ranking_by_message_count(self) -> None:
+        embed = build_ranking_embed(
             [
                 {
                     "user_id": 1,
-                    "display_name": "常連花子",
-                    "active_days": 28,
+                    "display_name": "発言花子",
                     "message_count": 250,
                 },
                 {
                     "user_id": 2,
-                    "display_name": "常連次郎",
-                    "active_days": 10,
+                    "display_name": "発言次郎",
                     "message_count": 40,
                 },
-            ]
+            ],
+            30,
         )
         text = embed_text(embed)
-        self.assertIn("常連花子", text)
-        self.assertIn("250", text)
-        self.assertIn("28", text)
-        self.assertIn("1.1", text)
-        self.assertIn("常連次郎", text)
-        self.assertIn("3.0", text)
-        self.assertIn("平均間隔", text)
-        self.assertIn("直近30日", text)
+        self.assertIn("発言数ランキング（直近30日）", text)
+        self.assertIn("発言花子", text)
+        self.assertIn("250件", text)
+        self.assertIn("発言次郎", text)
+        self.assertIn("40件", text)
+        self.assertNotIn("常連", text)
+        self.assertNotIn("平均間隔", text)
 
-    def test_empty_regulars_says_none(self) -> None:
-        embed = build_regulars_embed([])
+    def test_empty_ranking_says_none(self) -> None:
+        embed = build_ranking_embed([], 30)
         self.assertIn("ありません", embed_text(embed))
 
 
@@ -156,8 +152,8 @@ class AnnouncementsEmbedTests(unittest.TestCase):
         self.assertIn("広報太郎", text)
         self.assertIn("合宿の告知です", text)
         self.assertIn("2026/12/26 00:17", text)
-        self.assertIn("5件", text)
-        self.assertIn("ユニーク3人", text)
+        self.assertIn("延べ5件", text)
+        self.assertIn("リアクションした人数: 3人", text)
         self.assertIn("👍 3", text)
         self.assertIn("🎉 2", text)
         self.assertIn("https://discord.com/channels/999/222/333", text)
@@ -209,12 +205,10 @@ class FakeAnalyticsDatabase:
             "top_day": date(2026, 12, 20),
             "top_day_message_count": 30,
         }
-        self.regular_count = 4
-        self.regulars = [
+        self.ranking = [
             {
                 "user_id": 1,
-                "display_name": "常連花子",
-                "active_days": 28,
+                "display_name": "発言花子",
                 "message_count": 250,
             }
         ]
@@ -237,16 +231,19 @@ class FakeAnalyticsDatabase:
         )
         return self.summary
 
-    async def count_regulars(self, guild_id, today):
-        self._check("count_regulars", {"guild_id": guild_id, "today": today})
-        return self.regular_count
-
-    async def fetch_regulars(self, guild_id, today, *, limit=None):
+    async def fetch_message_ranking(
+        self, guild_id, start_date, end_date, *, limit=None
+    ):
         self._check(
-            "fetch_regulars",
-            {"guild_id": guild_id, "today": today, "limit": limit},
+            "fetch_message_ranking",
+            {
+                "guild_id": guild_id,
+                "start_date": start_date,
+                "end_date": end_date,
+                "limit": limit,
+            },
         )
-        return self.regulars
+        return self.ranking
 
     async def fetch_day_activity(self, guild_id, day):
         self._check("fetch_day_activity", {"guild_id": guild_id, "day": day})
@@ -288,7 +285,9 @@ def make_config(**overrides):
     values = {
         "activity_guild_id": 999,
         "activity_role_ids": (),
-        "announce_channel_id": 222,
+        "announce_channel_ids": (222,),
+        "event_channel_ids": (),
+        "english_channel_ids": (),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -302,7 +301,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         database = database or FakeAnalyticsDatabase()
         return ActivityCommands(config or make_config(), database), database
 
-    async def test_summary_uses_period_and_counts_regulars_for_today(self) -> None:
+    async def test_summary_uses_period_and_does_not_count_regulars(self) -> None:
         commands, database = self._commands()
         interaction = FakeInteraction(make_member(admin=True))
 
@@ -311,25 +310,21 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         today = datetime.now(JST).date()
         self.assertIn(today, (self.today_before, datetime.now(JST).date()))
         self.assertTrue(interaction.response.deferred)
-        self.assertEqual(
-            database.call_names(),
-            ["fetch_period_summary", "count_regulars"],
-        )
+        self.assertEqual(database.call_names(), ["fetch_period_summary"])
         summary_call = database.calls[0][1]
         self.assertEqual(summary_call["guild_id"], 999)
         self.assertEqual(summary_call["end_date"], today)
         self.assertEqual(
             summary_call["start_date"], today - timedelta(days=29)
         )
-        self.assertEqual(database.calls[1][1]["today"], today)
         self.assertEqual(len(interaction.followup.sent), 1)
         reply = interaction.followup.sent[0]
         self.assertTrue(reply["ephemeral"])
         text = embed_text(reply["embed"])
         self.assertIn("120", text)
         self.assertIn("9", text)
-        self.assertIn("4", text)
         self.assertIn("2026-12-20", text)
+        self.assertNotIn("常連", text)
 
     async def test_summary_accepts_custom_days(self) -> None:
         commands, database = self._commands()
@@ -343,6 +338,17 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
             summary_call["end_date"] - timedelta(days=6),
         )
         self.assertIn("直近7日", embed_text(interaction.followup.sent[0]["embed"]))
+
+    async def test_summary_clamps_start_to_analytics_cutoff(self) -> None:
+        commands, database = self._commands()
+        interaction = FakeInteraction(make_member(admin=True))
+
+        await commands.summary.callback(commands, interaction, days=365)
+
+        summary_call = database.calls[0][1]
+        self.assertGreaterEqual(
+            summary_call["start_date"], ANALYTICS_START_DATE
+        )
 
     async def test_summary_rejects_days_out_of_range(self) -> None:
         for days in (0, 366, -1):
@@ -399,7 +405,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         commands, database = self._commands(
-            config=make_config(announce_channel_id=None)
+            config=make_config(announce_channel_ids=())
         )
         interaction = FakeInteraction(make_member(admin=True))
 
@@ -409,38 +415,51 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         text = embed_text(interaction.followup.sent[0]["embed"])
         self.assertIn("告知はありません", text)
 
-    async def test_regulars_uses_limit_and_lists_regulars(self) -> None:
+    async def test_ranking_uses_days_limit_and_lists_by_message_count(
+        self,
+    ) -> None:
         commands, database = self._commands()
         interaction = FakeInteraction(make_member(admin=True))
 
-        await commands.regulars.callback(commands, interaction)
+        await commands.ranking.callback(commands, interaction)
 
-        self.assertEqual(database.call_names(), ["fetch_regulars"])
+        self.assertEqual(database.call_names(), ["fetch_message_ranking"])
         call = database.calls[0][1]
         self.assertEqual(call["limit"], 10)
-        self.assertIn(
-            call["today"], (self.today_before, datetime.now(JST).date())
-        )
+        today = call["end_date"]
+        self.assertEqual(call["start_date"], today - timedelta(days=29))
+        self.assertIn(today, (self.today_before, datetime.now(JST).date()))
         reply = interaction.followup.sent[0]
         self.assertTrue(reply["ephemeral"])
         text = embed_text(reply["embed"])
-        self.assertIn("常連花子", text)
-        self.assertIn("1.1", text)
+        self.assertIn("発言花子", text)
+        self.assertIn("250件", text)
+        self.assertNotIn("常連", text)
 
-    async def test_regulars_custom_limit_and_range_validation(self) -> None:
+    async def test_ranking_custom_days_and_limit_validation(self) -> None:
         commands, database = self._commands()
         interaction = FakeInteraction(make_member(admin=True))
 
-        await commands.regulars.callback(commands, interaction, limit=25)
+        await commands.ranking.callback(
+            commands, interaction, days=7, limit=25
+        )
 
-        self.assertEqual(database.calls[0][1]["limit"], 25)
-        for limit in (0, 26):
-            with self.subTest(limit=limit):
+        call = database.calls[0][1]
+        self.assertEqual(call["limit"], 25)
+        self.assertEqual(
+            call["start_date"],
+            max(
+                call["end_date"] - timedelta(days=6),
+                ANALYTICS_START_DATE,
+            ),
+        )
+        for days, limit in ((0, 10), (366, 10), (30, 0), (30, 26)):
+            with self.subTest(days=days, limit=limit):
                 commands, database = self._commands()
                 interaction = FakeInteraction(make_member(admin=True))
 
-                await commands.regulars.callback(
-                    commands, interaction, limit=limit
+                await commands.ranking.callback(
+                    commands, interaction, days=days, limit=limit
                 )
 
                 self.assertFalse(interaction.response.deferred)
@@ -451,7 +470,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_announcements_requires_configured_channel(self) -> None:
         commands, database = self._commands(
-            config=make_config(announce_channel_id=None)
+            config=make_config(announce_channel_ids=())
         )
         interaction = FakeInteraction(make_member(admin=True))
 
@@ -462,7 +481,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         reply = interaction.response.sent[0]
         self.assertTrue(reply["ephemeral"])
         self.assertEqual(reply["embed"].title, "エラー")
-        self.assertIn("RGA_ANNOUNCE_CHANNEL_ID", embed_text(reply["embed"]))
+        self.assertIn("RGA_ANNOUNCE_CHANNEL_IDS", embed_text(reply["embed"]))
 
     async def test_announcements_passes_limit_and_lists_links(self) -> None:
         commands, database = self._commands()
@@ -473,7 +492,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.call_names(), ["fetch_announcements"])
         call = database.calls[0][1]
         self.assertEqual(call["guild_id"], 999)
-        self.assertIsNone(call["start_date"])
+        self.assertEqual(call["start_date"], ANALYTICS_START_DATE)
         self.assertIn(
             call["end_date"], (self.today_before, datetime.now(JST).date())
         )
@@ -484,8 +503,8 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         text = embed_text(reply["embed"])
         self.assertIn("広報太郎", text)
         self.assertIn("合宿の告知です", text)
-        self.assertIn("5件", text)
-        self.assertIn("ユニーク3人", text)
+        self.assertIn("延べ5件", text)
+        self.assertIn("リアクションした人数: 3人", text)
         self.assertIn("https://discord.com/channels/999/222/333", text)
 
     async def test_announcements_rejects_limit_out_of_range(self) -> None:
@@ -527,7 +546,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         await commands.summary.callback(commands, interaction)
 
         self.assertTrue(interaction.response.deferred)
-        self.assertEqual(len(database.calls), 2)
+        self.assertEqual(len(database.calls), 1)
         self.assertTrue(interaction.followup.sent[0]["ephemeral"])
 
     async def test_non_member_user_gets_server_only_error(self) -> None:
@@ -544,7 +563,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         scenarios = [
             ("summary", {}),
             ("day", {"date": "2026-12-26"}),
-            ("regulars", {}),
+            ("ranking", {}),
             ("announcements", {}),
         ]
         for command_name, kwargs in scenarios:
@@ -596,7 +615,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         scenarios = [
             ("summary", {}),
             ("day", {"date": "2026-12-26"}),
-            ("regulars", {}),
+            ("ranking", {}),
             ("announcements", {}),
         ]
         for command_name, kwargs in scenarios:

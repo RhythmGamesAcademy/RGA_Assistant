@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 
-import { parsePeriod, resolveRange } from "./analytics.js";
+import { parseLanguage, parsePeriod, resolveRange } from "./analytics.js";
 import {
   SESSION_COOKIE,
   STATE_COOKIE,
@@ -20,9 +20,10 @@ import {
 import type { DataSource } from "./types.js";
 import { renderAnnouncementsPage } from "./views/announcements.js";
 import { renderDailyPage } from "./views/daily.js";
+import { renderEventsPage } from "./views/events.js";
 import { renderLoginPage } from "./views/login.js";
 import { renderOverviewPage } from "./views/overview.js";
-import { renderRegularsPage } from "./views/regulars.js";
+import { renderRankingPage } from "./views/ranking.js";
 
 export interface AppDeps {
   config: WebConfig;
@@ -225,12 +226,18 @@ export function createApp(deps: AppDeps): Hono {
     const key = parsePeriod(c.req.query("days"), "30");
     const sort =
       c.req.query("sort") === "reactions" ? "reactions" : "newest";
+    const language = parseLanguage(c.req.query("lang"));
     const range = resolveRange(key, now);
-    const data = await source.announcements(config.discordGuildId, range, sort);
+    const data = await source.announcements(
+      config.discordGuildId,
+      range,
+      sort,
+      language,
+    );
     return c.html(String(await renderAnnouncementsPage(data, key)));
   });
 
-  app.get("/regulars", async (c) => {
+  app.get("/events", async (c) => {
     c.header("Cache-Control", "no-store");
     const now = nowFn();
     if (
@@ -238,8 +245,32 @@ export function createApp(deps: AppDeps): Hono {
     ) {
       return c.redirect("/auth/login", 302);
     }
-    const data = await source.regulars(config.discordGuildId, now);
-    return c.html(String(await renderRegularsPage(data)));
+    const key = parsePeriod(c.req.query("days"), "30");
+    const sort =
+      c.req.query("sort") === "reactions" ? "reactions" : "newest";
+    const language = parseLanguage(c.req.query("lang"));
+    const range = resolveRange(key, now);
+    const data = await source.events(
+      config.discordGuildId,
+      range,
+      sort,
+      language,
+    );
+    return c.html(String(await renderEventsPage(data, key)));
+  });
+
+  app.get("/ranking", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const now = nowFn();
+    if (
+      readSessionUserId(getCookie(c, SESSION_COOKIE), config, now) === null
+    ) {
+      return c.redirect("/auth/login", 302);
+    }
+    const key = parsePeriod(c.req.query("days"), "30");
+    const range = resolveRange(key, now);
+    const data = await source.ranking(config.discordGuildId, range);
+    return c.html(String(await renderRankingPage(data, key)));
   });
 
   app.get("/daily", async (c) => {

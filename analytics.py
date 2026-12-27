@@ -1,13 +1,17 @@
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import discord
 from discord import app_commands
 
-from analytics_database import AnalyticsDatabase
+from analytics_database import (
+    ANALYTICS_START_AT,
+    ANALYTICS_START_DATE,
+    AnalyticsDatabase,
+    clamp_analytics_start_date,
+)
 from config import Config
 from embeds import (
     COLOR_INFO,
@@ -19,8 +23,7 @@ from embeds import (
 
 
 JST = timezone(timedelta(hours=9))
-REGULAR_WINDOW_DAYS = 30
-REGULAR_MIN_ACTIVE_DAYS = 10
+ANNOUNCEMENT_SYNC_DAYS = 30
 EXCERPT_MAX_LENGTH = 120
 
 logger = logging.getLogger("rga_assistant.analytics")
@@ -60,17 +63,6 @@ def make_excerpt(content: str, limit: int = EXCERPT_MAX_LENGTH) -> str:
             return collapsed
         return collapsed[: limit - 1] + "…"
     return ""
-
-
-def average_interval_days(
-    active_days: int,
-    window_days: int = REGULAR_WINDOW_DAYS,
-) -> float | None:
-    """Return the average days between active days, rounded half-up to 0.1."""
-    if active_days <= 0:
-        return None
-    value = Decimal(window_days) / Decimal(active_days)
-    return float(value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def emoji_key(emoji: discord.PartialEmoji | discord.Emoji | str) -> str:
@@ -113,22 +105,83 @@ def is_thread_channel(channel: Any) -> bool:
     )
 
 
+def activity_channel_names(channel: Any) -> tuple[str | None, ...]:
+    """Return a channel's name and, for threads, its parent channel name."""
+    parent = getattr(channel, "parent", None)
+    return (
+        getattr(channel, "name", None),
+        getattr(parent, "name", None),
+    )
+
+
 def is_excluded_activity_channel(
     channel_id: int,
     parent_id: int | None,
     excluded_channel_ids: tuple[int, ...],
+    *,
+    channel_names: tuple[str | None, ...] = (),
+    excluded_name_prefixes: tuple[str, ...] = (),
 ) -> bool:
     """Return whether a channel or its parent thread channel is excluded.
 
     Exclusion applies only to activity (``messages``) recording. The
     announcement channel body is still recorded as announcements even when
-    its channel ID is in the excluded list.
+    its channel ID is in the excluded list. Channel names are checked
+    case-insensitively against the configured prefixes (for example
+    ``ticket-`` and ``closed-``) including a thread's parent channel.
     """
-    if not excluded_channel_ids:
-        return False
-    if channel_id in excluded_channel_ids:
+    if excluded_channel_ids and (
+        channel_id in excluded_channel_ids
+        or (parent_id is not None and parent_id in excluded_channel_ids)
+    ):
         return True
-    return parent_id is not None and parent_id in excluded_channel_ids
+    if excluded_name_prefixes:
+        normalized_prefixes = tuple(
+            prefix.casefold() for prefix in excluded_name_prefixes if prefix
+        )
+        for name in channel_names:
+            if not name:
+                continue
+            lowered = str(name).casefold()
+            if any(lowered.startswith(prefix) for prefix in normalized_prefixes):
+                return True
+    return False
+
+
+def resolve_announcement_kind(
+    channel_id: int,
+    announce_channel_ids: tuple[int, ...],
+    event_channel_ids: tuple[int, ...],
+) -> str | None:
+    """Return the announcement kind for a channel, or None when untracked."""
+    if channel_id in announce_channel_ids:
+        return "announcement"
+    if channel_id in event_channel_ids:
+        return "event"
+    return None
+
+
+def resolve_announcement_language(
+    channel_id: int,
+    english_channel_ids: tuple[int, ...],
+) -> str:
+    """Return the announcement language tab for a channel."""
+    return "en" if channel_id in english_channel_ids else "ja"
+
+
+def resolve_avatar_url(user: Any) -> str | None:
+    """Return a 128px avatar URL for a Discord user or member, if available."""
+    for attribute in ("display_avatar", "avatar"):
+        asset = getattr(user, attribute, None)
+        if asset is None:
+            continue
+        with_size = getattr(asset, "with_size", None)
+        if callable(with_size):
+            asset = with_size(128)
+        url = getattr(asset, "url", None)
+        if isinstance(url, str) and url:
+            return url
+    return None
 
 
 def _escape(value: str) -> str:
@@ -154,12 +207,21 @@ def _format_posted_at(value: datetime, *, include_date: bool) -> str:
     return jst.strftime("%H:%M")
 
 
+def is_before_analytics_start(posted_at: datetime | None) -> bool:
+    """Return whether a timestamp is before the analytics aggregation start."""
+    if posted_at is None:
+        return False
+    if posted_at.tzinfo is None:
+        return posted_at < ANALYTICS_START_AT.replace(tzinfo=None)
+    return posted_at < ANALYTICS_START_AT
+
+
 def _format_reaction_summary(announcement: dict) -> str:
     reaction_count = int(announcement.get("reaction_count", 0) or 0)
     unique_reactors = int(announcement.get("unique_reactors", 0) or 0)
     summary = (
-        f"リアクション: {reaction_count}件"
-        f"（ユニーク{unique_reactors}人）"
+        f"リアクションした人数: {unique_reactors}人"
+        f"（延べ{reaction_count}件）"
     )
     reactions = announcement.get("reactions") or []
     if reactions:
@@ -211,7 +273,6 @@ def _format_announcement_lines(
 def build_summary_embed(
     period_label: str,
     summary: dict,
-    regular_count: int,
 ) -> discord.Embed:
     message_count = int(summary.get("message_count", 0) or 0)
     active_users = int(summary.get("active_users", 0) or 0)
@@ -229,11 +290,6 @@ def build_summary_embed(
     )
     embed.add_field(name="メッセージ数", value=str(message_count), inline=True)
     embed.add_field(name="発言者数", value=str(active_users), inline=True)
-    embed.add_field(
-        name="常連数（直近30日）",
-        value=str(regular_count),
-        inline=True,
-    )
     if top_day is None:
         top_day_value = "データがありません"
     else:
@@ -273,27 +329,23 @@ def build_day_embed(
     return embed
 
 
-def build_regulars_embed(regulars: list[dict]) -> discord.Embed:
+def build_ranking_embed(
+    ranking: list[dict],
+    days: int,
+) -> discord.Embed:
     embed = discord.Embed(
-        title="常連一覧（直近30日）",
+        title=f"発言数ランキング（直近{days}日）",
         color=COLOR_INFO,
     )
-    embed.set_footer(text="常連の基準: 直近30日で10日以上発言")
-    if not regulars:
-        embed.description = "条件に一致する常連はありません。"
+    if not ranking:
+        embed.description = "発言データがありません。"
         return embed
     lines: list[str] = []
-    for index, regular in enumerate(regulars, start=1):
-        display_name = regular.get("display_name") or regular.get("user_id", "")
+    for index, item in enumerate(ranking, start=1):
+        display_name = item.get("display_name") or item.get("user_id", "")
         name = _escape(str(display_name)) or "-"
-        active_days = int(regular.get("active_days", 0) or 0)
-        message_count = int(regular.get("message_count", 0) or 0)
-        interval = average_interval_days(active_days)
-        interval_text = "-" if interval is None else f"{interval:.1f}日"
-        lines.append(
-            f"{index}. {name} — 発言日数 {active_days}日 / "
-            f"発言数 {message_count}件 / 平均間隔の目安 {interval_text}"
-        )
+        message_count = int(item.get("message_count", 0) or 0)
+        lines.append(f"{index}. {name} — 発言数 {message_count}件")
     embed.description = truncate("\n".join(lines), MAX_DESCRIPTION)
     return embed
 
@@ -406,13 +458,12 @@ class ActivityCommands(app_commands.Group):
 
         await interaction.response.defer(thinking=True)
         today = datetime.now(JST).date()
-        start_date = today - timedelta(days=days - 1)
+        start_date = clamp_analytics_start_date(
+            today - timedelta(days=days - 1)
+        )
         try:
             summary = await self.database.fetch_period_summary(
                 guild_id, start_date, today
-            )
-            regular_count = await self.database.count_regulars(
-                guild_id, today
             )
         except Exception as exc:
             logger.error(
@@ -426,7 +477,7 @@ class ActivityCommands(app_commands.Group):
             f"直近{days}日（{start_date.isoformat()}〜{today.isoformat()}）"
         )
         await interaction.followup.send(
-            embed=build_summary_embed(period_label, summary, regular_count),
+            embed=build_summary_embed(period_label, summary),
             ephemeral=True,
         )
 
@@ -459,7 +510,7 @@ class ActivityCommands(app_commands.Group):
             activity = await self.database.fetch_day_activity(
                 guild_id, target_day
             )
-            if getattr(self.config, "announce_channel_id", None) is not None:
+            if getattr(self.config, "announce_channel_ids", ()):
                 announcements = (
                     await self.database.fetch_announcements_for_day(
                         guild_id, target_day
@@ -483,16 +534,30 @@ class ActivityCommands(app_commands.Group):
         )
 
     @app_commands.command(
-        name="regulars", description="常連の一覧を表示します。"
+        name="ranking", description="発言数のランキングを表示します。"
     )
-    @app_commands.describe(limit="表示件数（1〜25、既定10）")
-    async def regulars(
-        self, interaction: discord.Interaction, limit: int = 10
+    @app_commands.describe(
+        days="集計期間の日数（1〜365、既定30）",
+        limit="表示件数（1〜25、既定10）",
+    )
+    async def ranking(
+        self,
+        interaction: discord.Interaction,
+        days: int = 30,
+        limit: int = 10,
     ) -> None:
         if not await self._ensure_permission(interaction):
             return
         guild_id = await self._ensure_guild_id(interaction)
         if guild_id is None:
+            return
+        if not 1 <= days <= 365:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "days は1〜365の範囲で指定してください。"
+                ),
+                ephemeral=True,
+            )
             return
         if not 1 <= limit <= 25:
             await interaction.response.send_message(
@@ -505,20 +570,23 @@ class ActivityCommands(app_commands.Group):
 
         await interaction.response.defer(thinking=True)
         today = datetime.now(JST).date()
+        start_date = clamp_analytics_start_date(
+            today - timedelta(days=days - 1)
+        )
         try:
-            regulars = await self.database.fetch_regulars(
-                guild_id, today, limit=limit
+            ranking = await self.database.fetch_message_ranking(
+                guild_id, start_date, today, limit=limit
             )
         except Exception as exc:
             logger.error(
-                "Failed to aggregate activity regulars: %s",
+                "Failed to aggregate activity ranking: %s",
                 type(exc).__name__,
             )
             await self._report_failure(interaction)
             return
 
         await interaction.followup.send(
-            embed=build_regulars_embed(regulars),
+            embed=build_ranking_embed(ranking, days),
             ephemeral=True,
         )
 
@@ -543,11 +611,11 @@ class ActivityCommands(app_commands.Group):
                 ephemeral=True,
             )
             return
-        if getattr(self.config, "announce_channel_id", None) is None:
+        if not getattr(self.config, "announce_channel_ids", ()):
             await interaction.response.send_message(
                 embed=error_embed(
                     "告知チャンネルが設定されていません"
-                    "（RGA_ANNOUNCE_CHANNEL_ID）。"
+                    "（RGA_ANNOUNCE_CHANNEL_IDS）。"
                 ),
                 ephemeral=True,
             )
@@ -558,7 +626,7 @@ class ActivityCommands(app_commands.Group):
         try:
             announcements = await self.database.fetch_announcements(
                 guild_id,
-                None,
+                ANALYTICS_START_DATE,
                 today,
                 limit=limit,
                 order="newest",
@@ -612,12 +680,18 @@ class AnalyticsTracker:
         message_type = getattr(message, "type", discord.MessageType.default)
         if not is_normal_message_type(message_type):
             return
+        if is_before_analytics_start(getattr(message, "created_at", None)):
+            return
         channel = message.channel
         parent_id = getattr(channel, "parent_id", None)
         excluded_from_activity = is_excluded_activity_channel(
             channel.id,
             parent_id,
             self.config.activity_excluded_channel_ids,
+            channel_names=activity_channel_names(channel),
+            excluded_name_prefixes=getattr(
+                self.config, "activity_excluded_channel_prefixes", ()
+            ),
         )
 
         author = message.author
@@ -631,13 +705,21 @@ class AnalyticsTracker:
                 user_id=author.id,
                 posted_at=message.created_at,
             )
-            await self.database.upsert_user(author.id, author.display_name)
+            await self.database.upsert_user(
+                author.id,
+                author.display_name,
+                avatar_url=resolve_avatar_url(author),
+            )
 
-        if (
-            self.config.announce_channel_id is not None
-            and channel.id == self.config.announce_channel_id
-            and not is_thread_channel(channel)
-        ):
+        kind = resolve_announcement_kind(
+            channel.id,
+            self.config.announce_channel_ids,
+            self.config.event_channel_ids,
+        )
+        if kind is not None and not is_thread_channel(channel):
+            language = resolve_announcement_language(
+                channel.id, self.config.english_channel_ids
+            )
             await self.database.record_announcement(
                 message_id=message.id,
                 channel_id=channel.id,
@@ -645,6 +727,8 @@ class AnalyticsTracker:
                 author_name=author.display_name,
                 posted_at=message.created_at,
                 excerpt=make_excerpt(message.content or ""),
+                kind=kind,
+                language=language,
             )
 
     async def record_reaction_add(
@@ -750,10 +834,15 @@ class AnalyticsTracker:
             return
         if getattr(after, "bot", False):
             return
-        if before.display_name == after.display_name:
+        before_avatar = resolve_avatar_url(before)
+        after_avatar = resolve_avatar_url(after)
+        if (
+            before.display_name == after.display_name
+            and before_avatar == after_avatar
+        ):
             return
         await self.database.update_user_display_name(
-            after.id, after.display_name
+            after.id, after.display_name, avatar_url=after_avatar
         )
 
     async def sync_recent_announcements(
@@ -776,33 +865,46 @@ class AnalyticsTracker:
             or guild.id != self.config.activity_guild_id
         ):
             return
-        channel_id = self.config.announce_channel_id
-        if channel_id is None:
-            return
-        channel = guild.get_channel(channel_id)
-        if channel is None:
-            logger.warning(
-                "Announcement channel %s was not found for analytics sync",
-                channel_id,
+        announce_channel_ids = self.config.announce_channel_ids
+        event_channel_ids = self.config.event_channel_ids
+        for channel_id in (*announce_channel_ids, *event_channel_ids):
+            kind = resolve_announcement_kind(
+                channel_id, announce_channel_ids, event_channel_ids
             )
-            return
-        async for message in channel.history(limit=1000, after=since):
-            created_at = getattr(message, "created_at", None)
-            if created_at is not None and created_at < since:
+            if kind is None:
                 continue
-            message_type = getattr(message, "type", discord.MessageType.default)
-            if not is_normal_message_type(message_type):
+            channel = guild.get_channel(channel_id)
+            if channel is None:
+                logger.warning(
+                    "Announcement channel %s was not found for analytics sync",
+                    channel_id,
+                )
                 continue
-            author = message.author
-            await self.database.record_announcement(
-                message_id=message.id,
-                channel_id=channel_id,
-                author_id=author.id,
-                author_name=author.display_name,
-                posted_at=message.created_at,
-                excerpt=make_excerpt(message.content or ""),
-            )
-            await self.sync_announcement_reactions(message)
+            async for message in channel.history(limit=1000, after=since):
+                created_at = getattr(message, "created_at", None)
+                if created_at is not None and created_at < since:
+                    continue
+                if is_before_analytics_start(created_at):
+                    continue
+                message_type = getattr(
+                    message, "type", discord.MessageType.default
+                )
+                if not is_normal_message_type(message_type):
+                    continue
+                author = message.author
+                await self.database.record_announcement(
+                    message_id=message.id,
+                    channel_id=channel_id,
+                    author_id=author.id,
+                    author_name=author.display_name,
+                    posted_at=message.created_at,
+                    excerpt=make_excerpt(message.content or ""),
+                    kind=kind,
+                    language=resolve_announcement_language(
+                        channel_id, self.config.english_channel_ids
+                    ),
+                )
+                await self.sync_announcement_reactions(message)
 
     async def sync_announcement_reactions(
         self, message: discord.Message, *, raise_on_error: bool = False
@@ -840,7 +942,13 @@ class AnalyticsTracker:
             or guild_id != self.config.activity_guild_id
         ):
             return False
+        if channel_id is None:
+            return False
         return (
-            self.config.announce_channel_id is not None
-            and channel_id == self.config.announce_channel_id
+            resolve_announcement_kind(
+                channel_id,
+                self.config.announce_channel_ids,
+                self.config.event_channel_ids,
+            )
+            is not None
         )

@@ -5,6 +5,7 @@ from datetime import time, timedelta
 from unittest.mock import patch
 
 from config import (
+    DEFAULT_ACTIVITY_EXCLUDED_CHANNEL_IDS,
     load_config,
     load_env_files,
     parse_cancel_trigger,
@@ -328,9 +329,13 @@ class MeetingLogLoadConfigTests(unittest.TestCase):
 ANALYTICS_ENV_VARS = (
     "RGA_ANALYTICS_DATABASE_URL",
     "RGA_ACTIVITY_GUILD_ID",
+    "RGA_ANNOUNCE_CHANNEL_IDS",
     "RGA_ANNOUNCE_CHANNEL_ID",
+    "RGA_EVENT_CHANNEL_IDS",
+    "RGA_ENGLISH_CHANNEL_IDS",
     "RGA_ACTIVITY_ROLE_IDS",
     "RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS",
+    "RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES",
 )
 
 
@@ -361,9 +366,18 @@ class ActivityAnalyticsConfigTests(unittest.TestCase):
         config = self._load()
         self.assertIsNone(config.analytics_database_url)
         self.assertIsNone(config.activity_guild_id)
-        self.assertIsNone(config.announce_channel_id)
+        self.assertEqual(config.announce_channel_ids, ())
+        self.assertEqual(config.event_channel_ids, ())
+        self.assertEqual(config.english_channel_ids, ())
         self.assertEqual(config.activity_role_ids, ())
-        self.assertEqual(config.activity_excluded_channel_ids, ())
+        self.assertEqual(
+            config.activity_excluded_channel_ids,
+            DEFAULT_ACTIVITY_EXCLUDED_CHANNEL_IDS,
+        )
+        self.assertEqual(
+            config.activity_excluded_channel_prefixes,
+            ("ticket-", "closed-"),
+        )
 
     def test_analytics_database_url_requires_activity_guild_id(self) -> None:
         with self.assertRaisesRegex(ValueError, "RGA_ACTIVITY_GUILD_ID"):
@@ -373,18 +387,45 @@ class ActivityAnalyticsConfigTests(unittest.TestCase):
         config = self._load(
             RGA_ANALYTICS_DATABASE_URL=" postgresql://example.invalid/analytics ",
             RGA_ACTIVITY_GUILD_ID=" 123 ",
-            RGA_ANNOUNCE_CHANNEL_ID="456",
+            RGA_ANNOUNCE_CHANNEL_IDS="456,457",
+            RGA_EVENT_CHANNEL_IDS="458,459",
+            RGA_ENGLISH_CHANNEL_IDS="457,459",
             RGA_ACTIVITY_ROLE_IDS="10,20,10",
             RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS="30,40",
+            RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES=" Ticket- , custom-, ticket- ",
         )
         self.assertEqual(
             config.analytics_database_url,
             "postgresql://example.invalid/analytics",
         )
         self.assertEqual(config.activity_guild_id, 123)
-        self.assertEqual(config.announce_channel_id, 456)
+        self.assertEqual(config.announce_channel_ids, (456, 457))
+        self.assertEqual(config.event_channel_ids, (458, 459))
+        self.assertEqual(config.english_channel_ids, (457, 459))
         self.assertEqual(config.activity_role_ids, (10, 20))
-        self.assertEqual(config.activity_excluded_channel_ids, (30, 40))
+        self.assertEqual(
+            config.activity_excluded_channel_ids,
+            (*DEFAULT_ACTIVITY_EXCLUDED_CHANNEL_IDS, 30, 40),
+        )
+        self.assertEqual(
+            config.activity_excluded_channel_prefixes,
+            ("Ticket-", "custom-"),
+        )
+
+    def test_activity_excluded_channel_prefixes_can_be_disabled(self) -> None:
+        config = self._load(RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES=" ")
+        self.assertEqual(config.activity_excluded_channel_prefixes, ())
+
+    def test_legacy_announce_channel_id_is_still_read(self) -> None:
+        config = self._load(RGA_ANNOUNCE_CHANNEL_ID="456")
+        self.assertEqual(config.announce_channel_ids, (456,))
+
+    def test_announce_and_event_channels_must_not_overlap(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must not contain the same"):
+            self._load(
+                RGA_ANNOUNCE_CHANNEL_IDS="456",
+                RGA_EVENT_CHANNEL_IDS="456",
+            )
 
 
 SPLIT_ENV_VARS = ("DISCORD_TOKEN", "RGA_REMINDER_VALUE")

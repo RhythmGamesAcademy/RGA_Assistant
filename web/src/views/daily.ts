@@ -34,7 +34,7 @@ export function renderDailyPage(
     ? html`<p class="day-empty">この日の告知はありません</p>`
     : html`<ul class="day-announcements">${announcements.map(
         (item) =>
-          html`<li data-message-id="${item.messageId}"><span class="day-excerpt">${item.excerpt}</span><span class="ann-reactions">リアクション ${formatNumber(item.reactionCount)}</span></li>`,
+          html`<li data-message-id="${item.messageId}"><span class="day-excerpt">${item.excerpt}</span><span class="ann-reactions">リアクションした人数 ${formatNumber(item.uniqueReactors)}人</span></li>`,
       )}</ul>`}
 </article>`;
   });

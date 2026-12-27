@@ -276,9 +276,59 @@ class Config:
     meeting_log_window: timedelta = timedelta(hours=72)
     analytics_database_url: str | None = None
     activity_guild_id: int | None = None
-    announce_channel_id: int | None = None
+    announce_channel_ids: tuple[int, ...] = ()
+    event_channel_ids: tuple[int, ...] = ()
+    english_channel_ids: tuple[int, ...] = ()
     activity_role_ids: tuple[int, ...] = ()
     activity_excluded_channel_ids: tuple[int, ...] = ()
+    activity_excluded_channel_prefixes: tuple[str, ...] = (
+        "ticket-",
+        "closed-",
+    )
+
+
+# Channels that are visible only to staff, lecturers, or ticket participants.
+# These are excluded from activity totals by default (in addition to any IDs
+# configured via RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS). Announcement/event channel
+# bodies still record announcements symmetrically; none of these IDs are
+# announcement or event channels.
+DEFAULT_ACTIVITY_EXCLUDED_CHANNEL_IDS: tuple[int, ...] = (
+    # 運営内 (Operations)
+    1525765904003109006,
+    1564286120769093803,
+    1566338104703451257,
+    1584105067579973743,
+    1559511439256068176,
+    1518532515571171358,
+    1518532515571171359,
+    1518532515571171360,
+    1518532515571171361,
+    1518533440482578474,
+    1525764400278142986,
+    1562272142157029467,
+    1585231159506378883,
+    # Lecturer's Room
+    1545352307569463317,
+    1556305820000719001,
+    1545352691470041088,
+    1583059974525816882,
+    # 講師審査・講義審査 (staff-only review channels)
+    1537372430551752754,
+    1543130745290104873,
+    # 運営・主事専用チャンネル
+    1573642251048062986,
+    1543205733913333890,
+    # 研究棟 (Research Wing)
+    1518532515999256640,
+    1518532515999256641,
+    1518532515999256642,
+    1518532515999256643,
+    1518532515999256644,
+    # ゼミ・ステージ運営用の非公開チャンネル
+    1518532516284203110,
+    1541010905570086963,
+    1541011465748746310,
+)
 
 
 def load_config() -> Config:
@@ -497,19 +547,59 @@ def load_config() -> Config:
         os.getenv("RGA_ACTIVITY_GUILD_ID", ""),
         "RGA_ACTIVITY_GUILD_ID",
     )
-    announce_channel_id = parse_optional_id(
-        os.getenv("RGA_ANNOUNCE_CHANNEL_ID", ""),
-        "RGA_ANNOUNCE_CHANNEL_ID",
+    announce_channel_ids = parse_discord_ids(
+        os.getenv("RGA_ANNOUNCE_CHANNEL_IDS", "").strip()
+        or os.getenv("RGA_ANNOUNCE_CHANNEL_ID", ""),
+        "RGA_ANNOUNCE_CHANNEL_IDS (or legacy RGA_ANNOUNCE_CHANNEL_ID)",
+        allow_empty=True,
+    )
+    event_channel_ids = parse_discord_ids(
+        os.getenv("RGA_EVENT_CHANNEL_IDS", ""),
+        "RGA_EVENT_CHANNEL_IDS",
+        allow_empty=True,
+    )
+    if set(announce_channel_ids) & set(event_channel_ids):
+        raise ValueError(
+            "RGA_ANNOUNCE_CHANNEL_IDS and RGA_EVENT_CHANNEL_IDS must not "
+            "contain the same channel."
+        )
+    english_channel_ids = parse_discord_ids(
+        os.getenv("RGA_ENGLISH_CHANNEL_IDS", ""),
+        "RGA_ENGLISH_CHANNEL_IDS",
+        allow_empty=True,
     )
     activity_role_ids = parse_discord_ids(
         os.getenv("RGA_ACTIVITY_ROLE_IDS", ""),
         "RGA_ACTIVITY_ROLE_IDS",
         allow_empty=True,
     )
-    activity_excluded_channel_ids = parse_discord_ids(
+    configured_excluded_channel_ids = parse_discord_ids(
         os.getenv("RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS", ""),
         "RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS",
         allow_empty=True,
+    )
+    activity_excluded_channel_ids = tuple(
+        dict.fromkeys(
+            (
+                *DEFAULT_ACTIVITY_EXCLUDED_CHANNEL_IDS,
+                *configured_excluded_channel_ids,
+            )
+        )
+    )
+    activity_excluded_channel_prefixes = []
+    seen_prefixes: set[str] = set()
+    for part in os.getenv(
+        "RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES",
+        "ticket-,closed-",
+    ).split(","):
+        prefix = part.strip()
+        key = prefix.casefold()
+        if not prefix or key in seen_prefixes:
+            continue
+        seen_prefixes.add(key)
+        activity_excluded_channel_prefixes.append(prefix)
+    activity_excluded_channel_prefixes = tuple(
+        activity_excluded_channel_prefixes
     )
     if analytics_database_url is not None and activity_guild_id is None:
         raise ValueError(
@@ -559,7 +649,10 @@ def load_config() -> Config:
         meeting_log_window=meeting_log_window,
         analytics_database_url=analytics_database_url,
         activity_guild_id=activity_guild_id,
-        announce_channel_id=announce_channel_id,
+        announce_channel_ids=announce_channel_ids,
+        event_channel_ids=event_channel_ids,
+        english_channel_ids=english_channel_ids,
         activity_role_ids=activity_role_ids,
         activity_excluded_channel_ids=activity_excluded_channel_ids,
+        activity_excluded_channel_prefixes=activity_excluded_channel_prefixes,
     )

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
 import { html } from "hono/html";
 import { describe, expect, it } from "vitest";
 
@@ -6,15 +9,17 @@ import type {
   AnnouncementItem,
   AnnouncementsData,
   DailyData,
+  EventsData,
   OverviewData,
-  RegularsData,
+  RankingData,
 } from "../types";
 import { renderAnnouncementsPage } from "./announcements";
 import { renderDailyPage } from "./daily";
+import { renderEventsPage } from "./events";
 import { PERIOD_LABELS, pageLayout } from "./layout";
 import { renderLoginPage } from "./login";
 import { renderOverviewPage } from "./overview";
-import { renderRegularsPage } from "./regulars";
+import { renderRankingPage } from "./ranking";
 
 async function render(value: unknown): Promise<string> {
   return String(await value);
@@ -55,54 +60,54 @@ function makeAnnouncement(
   };
 }
 
+function makeRankingItems(): RankingData["ranking"] {
+  return [
+    {
+      userId: "u1",
+      displayName: "Alice",
+      avatarUrl: "https://cdn.discordapp.com/avatars/u1/abc.png?size=128",
+      activeDays: 28,
+      messageCount: 1842,
+    },
+    {
+      userId: "u2",
+      displayName: "Bob",
+      avatarUrl: null,
+      activeDays: 12,
+      messageCount: 300,
+    },
+  ];
+}
+
 function makeOverview(): OverviewData {
   const heatmap = makeHeatmap();
-  heatmap[1][7] = { weekday: 1, bucket: 7, average: 120, count: 2 };
-  heatmap[0][5] = { weekday: 0, bucket: 5, average: 40.5, count: 2 };
+  heatmap[1][7] = { weekday: 1, bucket: 7, average: 12.5, count: 4 };
+  heatmap[0][5] = { weekday: 0, bucket: 5, average: 3, count: 2 };
   return {
     range: makeRange("30"),
     messageCount: 12840,
     activeUsers: 128,
+    averageMessagesPerDay: 428,
     topDay: { date: "2026-12-25", messageCount: 900 },
     announcementCount: 5,
-    averageReactionCount: 86,
     daily: [
       {
         date: "2026-12-24",
         messageCount: 100,
         activeUsers: 12,
-        announcementReactionCount: 0,
       },
       {
         date: "2026-12-25",
         messageCount: 200,
         activeUsers: 20,
-        announcementReactionCount: 120,
       },
       {
         date: "2026-12-26",
         messageCount: 50,
         activeUsers: 8,
-        announcementReactionCount: 0,
       },
     ],
-    regularCount: 34,
-    regulars: [
-      {
-        userId: "u1",
-        displayName: "Alice",
-        activeDays: 28,
-        messageCount: 1842,
-        averageIntervalDays: 1.1,
-      },
-      {
-        userId: "u2",
-        displayName: "Bob",
-        activeDays: 12,
-        messageCount: 300,
-        averageIntervalDays: 2.5,
-      },
-    ],
+    ranking: makeRankingItems(),
     heatmap,
     bestSlot: heatmap[1][7],
     latestAnnouncements: [makeAnnouncement()],
@@ -114,12 +119,11 @@ function makeEmptyOverview(): OverviewData {
     range: makeRange("7"),
     messageCount: 0,
     activeUsers: 0,
+    averageMessagesPerDay: null,
     topDay: null,
     announcementCount: 0,
-    averageReactionCount: null,
     daily: [],
-    regularCount: 0,
-    regulars: [],
+    ranking: [],
     heatmap: makeHeatmap(),
     bestSlot: null,
     latestAnnouncements: [],
@@ -132,6 +136,7 @@ function makeAnnouncementsData(
   return {
     range: makeRange("30"),
     sort: "reactions",
+    language: "ja",
     announcements: [
       makeAnnouncement({
         messageId: "1001",
@@ -161,27 +166,12 @@ function makeAnnouncementsData(
   };
 }
 
-function makeRegularsData(
-  overrides: Partial<RegularsData> = {},
-): RegularsData {
+function makeRankingData(
+  overrides: Partial<RankingData> = {},
+): RankingData {
   return {
-    regularCount: 2,
-    regulars: [
-      {
-        userId: "u1",
-        displayName: "Alice",
-        activeDays: 28,
-        messageCount: 1842,
-        averageIntervalDays: 1.1,
-      },
-      {
-        userId: "u2",
-        displayName: "Bob",
-        activeDays: 12,
-        messageCount: 300,
-        averageIntervalDays: 2.5,
-      },
-    ],
+    range: makeRange("30"),
+    ranking: makeRankingItems(),
     ...overrides,
   };
 }
@@ -194,24 +184,26 @@ function makeDailyData(overrides: Partial<DailyData> = {}): DailyData {
         date: "2026-12-24",
         messageCount: 100,
         activeUsers: 12,
-        announcementReactionCount: 0,
       },
       {
         date: "2026-12-25",
         messageCount: 1200,
         activeUsers: 25,
-        announcementReactionCount: 120,
       },
       {
         date: "2026-12-26",
         messageCount: 0,
         activeUsers: 0,
-        announcementReactionCount: 0,
       },
     ],
     announcementsByDate: {
       "2026-12-25": [
-        { messageId: "1001", excerpt: "クリスマスイベント開催", reactionCount: 120 },
+        {
+          messageId: "1001",
+          excerpt: "クリスマスイベント開催",
+          reactionCount: 120,
+          uniqueReactors: 100,
+        },
       ],
       "2026-12-26": [],
     },
@@ -234,11 +226,12 @@ describe("pageLayout", () => {
   const pages = [
     { active: "overview", label: "概要", href: "/" },
     { active: "announcements", label: "告知分析", href: "/announcements" },
-    { active: "regulars", label: "常連", href: "/regulars" },
+    { active: "events", label: "イベント", href: "/events" },
+    { active: "ranking", label: "ランキング", href: "/ranking" },
     { active: "daily", label: "日別データ", href: "/daily" },
   ] as const;
 
-  it("ナビに4項目があり現在ページが aria-current=page になる", async () => {
+  it("ナビに5項目があり現在ページが aria-current=page になる", async () => {
     for (const current of pages) {
       const out = await render(
         pageLayout("テスト", current.active, html`<p id="body-marker">本文</p>`),
@@ -257,23 +250,77 @@ describe("pageLayout", () => {
     }
   });
 
-  it("インライン CSS のみでダークテーマ・白カード・レスポンシブを含む", async () => {
+  it("ナビに常連ページが残っていない", async () => {
+    const out = await render(
+      pageLayout("テスト", "overview", html`<p>本文</p>`),
+    );
+    expect(out).not.toContain('href="/regulars"');
+    expect(out).not.toContain("常連");
+  });
+
+  it("インライン CSS のみでダーク/ライトテーマ・レスポンシブを含む", async () => {
     const out = await render(
       pageLayout("テスト", "overview", html`<p>本文</p>`),
     );
     expect(out).toContain("<!DOCTYPE html>");
     expect(out).toContain('<html lang="ja">');
     expect(out).toContain('<meta name="viewport"');
+    expect(out).toContain('<meta name="color-scheme" content="dark light">');
     expect(out).toContain("<style>");
     expect(out).not.toMatch(/<link\b/i);
-    expect(out).not.toMatch(/<script\b/i);
     expect(out).not.toMatch(/@import/i);
     expect(out).not.toMatch(/fonts\.googleapis|fonts\.gstatic|cdn\./i);
     expect(out).toContain("@media (max-width: 820px)");
-    expect(out).toContain("background: #0f172a");
-    expect(out).toContain("background: #fff");
+    expect(out).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(out).toContain(":root[data-theme=\"light\"]");
+    expect(out).toContain("--surface: #11141d");
+    expect(out).toContain("--surface: #ffffff");
+    expect(out).toContain("var(--surface)");
     expect(out).toContain('<form class="logout-form" method="post" action="/auth/logout">');
     expect(out).toContain("ログアウト");
+  });
+
+  it("テーマ切り替えボタンと保存スクリプトを含む", async () => {
+    const out = await render(
+      pageLayout("テスト", "overview", html`<p>本文</p>`),
+    );
+    expect(out).toContain('class="theme-toggle"');
+    expect(out).toContain('type="button" data-theme-toggle');
+    expect(out).toContain('aria-label="テーマを切り替え"');
+    expect(out).toContain('<svg class="icon-sun"');
+    expect(out).toContain('<svg class="icon-moon"');
+    expect(out).toContain('localStorage.getItem("rga-theme")');
+    expect(out).toContain('prefers-color-scheme: dark');
+    expect(out).toContain('localStorage.setItem(KEY,next)');
+    expect(out.match(/<script\b/g) ?? []).toHaveLength(2);
+  });
+
+  it("インラインスクリプトのハッシュが CSP の script-src に含まれる", async () => {
+    const out = await render(
+      pageLayout("テスト", "overview", html`<p>本文</p>`),
+    );
+    const scripts = [...out.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+      (match) => match[1],
+    );
+    expect(scripts).toHaveLength(2);
+
+    const vercel = JSON.parse(
+      readFileSync(new URL("../../vercel.json", import.meta.url), "utf8"),
+    ) as {
+      headers: {
+        headers: { key: string; value: string }[];
+      }[];
+    };
+    const csp = vercel.headers
+      .flatMap((entry) => entry.headers)
+      .find((header) => header.key === "Content-Security-Policy")?.value;
+    expect(csp).toBeDefined();
+    for (const script of scripts) {
+      const hash = createHash("sha256")
+        .update(script, "utf8")
+        .digest("base64");
+      expect(csp).toContain(`'sha256-${hash}'`);
+    }
   });
 
   it("タイトルと本文をエスケープする", async () => {
@@ -294,7 +341,10 @@ describe("renderLoginPage", () => {
     expect(out).toContain("Discord");
     expect(out).not.toContain('role="alert"');
     expect(out).toContain("<style>");
-    expect(out).not.toMatch(/<script\b|<link\b/i);
+    expect(out).toContain('class="theme-toggle login-theme-toggle"');
+    expect(out).toContain("data-theme-toggle");
+    expect(out).not.toMatch(/<link\b/i);
+    expect(out.match(/<script\b/g) ?? []).toHaveLength(2);
   });
 
   it("エラーメッセージを表示し HTML エスケープする", async () => {
@@ -310,20 +360,18 @@ describe("renderLoginPage", () => {
 });
 
 describe("renderOverviewPage", () => {
-  it("KPI・期間リンク・注記・ユーザー名を表示する", async () => {
+  it("活動量KPI・期間リンク・注記・ユーザー名を表示する", async () => {
     const out = await render(renderOverviewPage(makeOverview(), "30", "rky"));
     expect(out).toContain("メッセージ数（30日）");
     expect(out).toContain("12,840");
-    expect(out).toContain("発言者 128人");
-    expect(out).toContain("2026/12/25");
-    expect(out).toContain("常連");
-    expect(out).toMatch(/34\s*<small>人<\/small>/);
-    expect(out).toContain("直近30日（固定）");
-    expect(out).toContain("告知の平均リアクション");
-    expect(out).toContain("86.0");
-    expect(out).toContain("反応のいい投稿時間帯");
+    expect(out).toContain("発言者数");
+    expect(out).toContain("128");
+    expect(out).toContain("1日平均メッセージ数");
+    expect(out).toContain("428.0");
+    expect(out).toContain("活発な時間帯");
     expect(out).toContain("火曜 21-24時");
-    expect(out).toContain("平均 120.0件 / 告知");
+    expect(out).toContain("1日あたり平均 12.5件");
+    expect(out).toContain("2026/12/25");
     expect(out).toContain('href="/?days=7"');
     expect(out).toContain(
       '<a href="/?days=30" class="active" aria-current="true">30日</a>',
@@ -336,6 +384,8 @@ describe("renderOverviewPage", () => {
     expect(out).toContain(
       '<a href="/" class="active" aria-current="page">概要</a>',
     );
+    expect(out).not.toContain("常連");
+    expect(out).not.toContain("告知の平均リアクション");
   });
 
   it("userName が null のときはユーザー表示を出さない", async () => {
@@ -346,7 +396,7 @@ describe("renderOverviewPage", () => {
     expect(out).toContain('<form class="logout-form" method="post" action="/auth/logout">');
   });
 
-  it("告知マーク付きの日別バーとヒートマップを表示する", async () => {
+  it("告知マークなしの日別バーと活動量ヒートマップを表示する", async () => {
     const out = await render(renderOverviewPage(makeOverview(), "30", null));
     expect(out.match(/style="height:\d+%"/g) ?? []).toHaveLength(3);
     expect(out).toContain('<div class="bar" style="height:50%"></div>');
@@ -354,11 +404,12 @@ describe("renderOverviewPage", () => {
     expect(out).toContain(
       '<div class="bar weekend" style="height:25%"></div>',
     );
-    expect(out.match(/class="ann-dot"/g) ?? []).toHaveLength(1);
-    expect(out).toContain("📣");
+    expect(out).not.toContain("ann-dot");
+    expect(out).not.toContain("📣");
     expect(out).toContain("2026/12/25 メッセージ 200件");
 
     expect(out).toMatch(/<table[^>]*class="heat"/);
+    expect(out).toContain('aria-label="活動量ヒートマップ"');
     for (const label of ["月", "火", "水", "木", "金", "土", "日"]) {
       expect(out).toContain(`<th scope="row">${label}</th>`);
     }
@@ -375,37 +426,40 @@ describe("renderOverviewPage", () => {
       expect(out).toContain(`<th scope="col">${header}</th>`);
     }
     expect(out.match(/<td class="blank">—<\/td>/g) ?? []).toHaveLength(54);
-    expect(out).toContain(">120.0</td>");
-    expect(out).toContain(">40.5</td>");
-    expect(out).toContain("告知の実績なし");
-    expect(out).toContain("選択期間の告知");
-    expect(out).not.toContain("過去の全告知");
+    expect(out).toContain(">12.5</td>");
+    expect(out).toContain(">3.0</td>");
+    expect(out).toContain("火曜 21-24時 1日あたり平均 12.5件（4日分）");
+    expect(out).toContain("色が濃いほどメッセージ数が多い");
+    expect(out).toContain("— はデータなし");
+    expect(out).toContain("曜日 × 時間帯ごとの1日あたり平均メッセージ数（選択期間）");
+    expect(out).not.toContain("告知の実績なし");
     expect(out).toContain('class="chart-scroll"');
   });
 
-  it("常連ランキングは最大10件、最新告知は最大5件でリンクを表示する", async () => {
+  it("発言数ランキングは最大10件、最新告知は最大5件でリンクを表示する", async () => {
     const data = makeOverview();
-    data.regulars = Array.from({ length: 12 }, (_, i) => ({
+    data.ranking = Array.from({ length: 12 }, (_, i) => ({
       userId: `u${i + 1}`,
-      displayName: `常連太郎${String(i + 1).padStart(2, "0")}`,
+      displayName: `発言太郎${String(i + 1).padStart(2, "0")}`,
+      avatarUrl: null,
       activeDays: 20 - i,
       messageCount: 100 + i,
-      averageIntervalDays: 1.5,
     }));
     data.latestAnnouncements = Array.from({ length: 7 }, (_, i) =>
       makeAnnouncement({ messageId: `m${i + 1}`, excerpt: `告知本文-${i + 1}` }),
     );
     const out = await render(renderOverviewPage(data, "30", null));
-    expect(out).toContain("常連太郎01");
-    expect(out).toContain("常連太郎10");
-    expect(out).not.toContain("常連太郎11");
-    expect(out).not.toContain("常連太郎12");
+    expect(out).toContain("発言太郎01");
+    expect(out).toContain("発言太郎10");
+    expect(out).not.toContain("発言太郎11");
+    expect(out).not.toContain("発言太郎12");
     expect(out).toContain("告知本文-1");
     expect(out).toContain("告知本文-5");
     expect(out).not.toContain("告知本文-6");
     expect(out).not.toContain("告知本文-7");
-    expect(out).toContain("約1.5日");
-    expect(out).toContain('href="/regulars"');
+    expect(out).not.toContain("リアクション");
+    expect(out).not.toContain("ユニーク");
+    expect(out).toContain('href="/ranking?days=30"');
     expect(out).toContain('href="/announcements"');
   });
 
@@ -413,7 +467,7 @@ describe("renderOverviewPage", () => {
     const out = await render(renderOverviewPage(makeEmptyOverview(), "7", null));
     expect(out).toContain("告知はまだありません");
     expect(out).toContain("日別データはまだありません");
-    expect(out).toContain("常連はまだいません");
+    expect(out).toContain("発言データがまだありません");
     expect(out).toContain("—");
     expect(out.match(/<td class="blank">—<\/td>/g) ?? []).toHaveLength(56);
     expect(out).not.toMatch(/NaN|undefined/);
@@ -422,13 +476,13 @@ describe("renderOverviewPage", () => {
 
   it("表示名・抜粋・ユーザー名を HTML エスケープする", async () => {
     const data = makeOverview();
-    data.regulars = [
+    data.ranking = [
       {
         userId: "evil",
         displayName: "<img src=x onerror=alert(1)>",
+        avatarUrl: null,
         activeDays: 20,
         messageCount: 5,
-        averageIntervalDays: 1.5,
       },
     ];
     data.latestAnnouncements = [
@@ -441,12 +495,13 @@ describe("renderOverviewPage", () => {
     expect(out).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(out).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(out).toContain("&lt;b&gt;user&lt;/b&gt;");
-    expect(out).not.toMatch(/<script\b/i);
+    expect(out).not.toContain("<script>alert(1)");
+    expect(out.match(/<script\b/g) ?? []).toHaveLength(2);
   });
 });
 
 describe("renderAnnouncementsPage", () => {
-  it("投稿日時（JST）・抜粋・リアクション数・ユニーク人数・Discord リンクを表示する", async () => {
+  it("投稿日時（JST）・抜粋・リアクションした人数と合計・Discord リンクを表示する", async () => {
     const out = await render(
       renderAnnouncementsPage(makeAnnouncementsData(), "30"),
     );
@@ -456,10 +511,10 @@ describe("renderAnnouncementsPage", () => {
     expect(out).toContain("2件表示（最大100件）");
     expect(out).toContain("クリスマスイベント開催のお知らせ");
     expect(out).toContain("年末イベントの募集");
-    expect(out).toContain("1,234");
-    expect(out).toContain("1,100人");
-    expect(out).toContain("47");
-    expect(out).toContain("43人");
+    expect(out).toContain("リアクションした人数 <strong>1,100人</strong>");
+    expect(out).toContain("リアクション合計 <strong>1,234</strong>件");
+    expect(out).toContain("リアクションした人数 <strong>43人</strong>");
+    expect(out).toContain("リアクション合計 <strong>47</strong>件");
     expect(out).toMatch(
       /<a [^>]*href="https:\/\/discord\.com\/channels\/1\/2001\/1001"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/,
     );
@@ -470,24 +525,58 @@ describe("renderAnnouncementsPage", () => {
     expect(out).toContain(
       '<li><span class="emoji">🎄</span><span>1,234</span></li>',
     );
+    expect(out).toContain("1時間以内の連続投稿は同じ告知として");
   });
 
-  it("期間リンクと並び替えリンクが現在の選択を保つ", async () => {
+  it("日本語/English タブを表示し、選択中タブと期間・並び替えリンクに言語を保つ", async () => {
     const out = await render(
       renderAnnouncementsPage(makeAnnouncementsData(), "30"),
     );
-    expect(out).toContain('href="/announcements?days=7&sort=reactions"');
     expect(out).toContain(
-      '<a href="/announcements?days=30&sort=reactions" class="active" aria-current="true">30日</a>',
+      '<a href="/announcements?days=30&sort=reactions&lang=ja" class="active" aria-current="true">日本語</a>',
     );
-    expect(out).toContain('href="/announcements?days=90&sort=reactions"');
-    expect(out).toContain('href="/announcements?days=all&sort=reactions"');
-    expect(out).toContain('href="/announcements?days=30&sort=newest"');
     expect(out).toContain(
-      '<a href="/announcements?days=30&sort=reactions" class="active" aria-current="true">リアクション順</a>',
+      '<a href="/announcements?days=30&sort=reactions&lang=en">English</a>',
+    );
+    expect(out).toContain(
+      'href="/announcements?days=7&sort=reactions&lang=ja"',
+    );
+    expect(out).toContain(
+      '<a href="/announcements?days=30&sort=reactions&lang=ja" class="active" aria-current="true">30日</a>',
+    );
+    expect(out).toContain(
+      'href="/announcements?days=90&sort=reactions&lang=ja"',
+    );
+    expect(out).toContain(
+      'href="/announcements?days=all&sort=reactions&lang=ja"',
+    );
+    expect(out).toContain(
+      'href="/announcements?days=30&sort=newest&lang=ja"',
+    );
+    expect(out).toContain(
+      '<a href="/announcements?days=30&sort=reactions&lang=ja" class="active" aria-current="true">リアクション順</a>',
     );
     expect(out).toContain(
       '<a href="/announcements" class="active" aria-current="page">告知分析</a>',
+    );
+
+    const englishOut = await render(
+      renderAnnouncementsPage(
+        makeAnnouncementsData({ language: "en" }),
+        "30",
+      ),
+    );
+    expect(englishOut).toContain(
+      '<a href="/announcements?days=30&sort=reactions&lang=en" class="active" aria-current="true">English</a>',
+    );
+    expect(englishOut).toContain(
+      'href="/announcements?days=30&sort=newest&lang=en"',
+    );
+    expect(englishOut).toContain(
+      'href="/announcements?days=7&sort=reactions&lang=en"',
+    );
+    expect(englishOut).not.toMatch(
+      /<a href="\/announcements\?days=30&sort=reactions&lang=ja"[^>]*aria-current/,
     );
 
     const newestOut = await render(
@@ -496,27 +585,39 @@ describe("renderAnnouncementsPage", () => {
         "7",
       ),
     );
-    expect(newestOut).toContain('href="/announcements?days=7&sort=reactions"');
     expect(newestOut).toContain(
-      '<a href="/announcements?days=7&sort=newest" class="active" aria-current="true">新着順</a>',
+      'href="/announcements?days=7&sort=reactions&lang=ja"',
     );
-    expect(newestOut).toContain('href="/announcements?days=30&sort=newest"');
+    expect(newestOut).toContain(
+      '<a href="/announcements?days=7&sort=newest&lang=ja" class="active" aria-current="true">新着順</a>',
+    );
+    expect(newestOut).toContain(
+      'href="/announcements?days=30&sort=newest&lang=ja"',
+    );
     expect(newestOut).not.toMatch(
-      /<a href="\/announcements\?days=7&sort=reactions"[^>]*aria-current/,
+      /<a href="\/announcements\?days=7&sort=reactions&lang=ja"[^>]*aria-current/,
     );
   });
 
-  it("0件のときは空メッセージとリンクを表示する", async () => {
+  it("0件のときは言語別の空メッセージとリンクを表示する", async () => {
     const out = await render(
       renderAnnouncementsPage(
-        { range: makeRange("7"), sort: "newest", announcements: [] },
+        { range: makeRange("7"), sort: "newest", language: "ja", announcements: [] },
         "7",
       ),
     );
     expect(out).toContain("告知はまだありません");
-    expect(out).toContain('href="/announcements?days=7&sort=reactions"');
-    expect(out).toContain('href="/announcements?days=30&sort=newest"');
+    expect(out).toContain('href="/announcements?days=7&sort=reactions&lang=ja"');
+    expect(out).toContain('href="/announcements?days=30&sort=newest&lang=ja"');
     expect(out).not.toMatch(/NaN|undefined/);
+
+    const enOut = await render(
+      renderAnnouncementsPage(
+        { range: makeRange("7"), sort: "newest", language: "en", announcements: [] },
+        "7",
+      ),
+    );
+    expect(enOut).toContain("英語の告知はまだありません");
   });
 
   it("抜粋・表示名・絵文字をエスケープし、Discord 以外の URL はリンクにしない", async () => {
@@ -549,77 +650,202 @@ describe("renderAnnouncementsPage", () => {
     expect(out).not.toContain('onclick="alert(1)"');
     expect(out).not.toContain("discord.com.evil.example");
     expect(out.match(/href="#"/g) ?? []).toHaveLength(3);
-    expect(out).not.toMatch(/<script\b/i);
+    expect(out).not.toContain("<script>alert(1)");
+    expect(out.match(/<script\b/g) ?? []).toHaveLength(2);
   });
 });
 
-describe("renderRegularsPage", () => {
-  it("基準と各人の発言日数・発言数・平均間隔を表示する", async () => {
-    const out = await render(renderRegularsPage(makeRegularsData()));
-    expect(out).toContain("直近30日で10日以上");
-    expect(out).toContain("<h1>常連</h1>");
+describe("renderEventsPage", () => {
+  function makeEventsData(overrides: Partial<EventsData> = {}): EventsData {
+    return {
+      range: makeRange("30"),
+      sort: "reactions",
+      language: "ja",
+      events: [
+        makeAnnouncement({
+          messageId: "5001",
+          channelId: "2101",
+          excerpt: "学園祭イベント開催",
+          reactionCount: 88,
+          uniqueReactors: 70,
+          reactions: [{ emoji: "🎉", count: 88 }],
+          url: "https://discord.com/channels/1/2101/5001",
+        }),
+      ],
+      ...overrides,
+    };
+  }
+
+  it("独立ページとしてイベント告知・言語タブ・期間・並び替えリンクを表示する", async () => {
+    const out = await render(renderEventsPage(makeEventsData(), "30"));
+    expect(out).toContain("<h1>イベント告知</h1>");
+    expect(out).toContain("学園祭イベント開催");
+    expect(out).toContain("1件表示（最大100件）");
+    expect(out).toContain("イベント告知は通常の告知集計とは別枠です");
+    expect(out).toContain(
+      '<a href="/events?days=30&sort=reactions&lang=ja" class="active" aria-current="true">日本語</a>',
+    );
+    expect(out).toContain(
+      '<a href="/events?days=30&sort=reactions&lang=en">English</a>',
+    );
+    expect(out).toContain('href="/events?days=7&sort=reactions&lang=ja"');
+    expect(out).toContain(
+      '<a href="/events?days=30&sort=reactions&lang=ja" class="active" aria-current="true">30日</a>',
+    );
+    expect(out).toContain(
+      '<a href="/events?days=30&sort=reactions&lang=ja" class="active" aria-current="true">リアクション順</a>',
+    );
+    expect(out).toContain(
+      '<a href="/events" class="active" aria-current="page">イベント</a>',
+    );
+    expect(out).toContain(
+      'href="https://discord.com/channels/1/2101/5001"',
+    );
+  });
+
+  it("英語タブでは English が選択状態になる", async () => {
+    const out = await render(
+      renderEventsPage(makeEventsData({ language: "en" }), "30"),
+    );
+    expect(out).toContain(
+      '<a href="/events?days=30&sort=reactions&lang=en" class="active" aria-current="true">English</a>',
+    );
+    expect(out).toContain('href="/events?days=7&sort=reactions&lang=en"');
+    expect(out).toContain('href="/events?days=30&sort=newest&lang=en"');
+  });
+
+  it("0件のときは空メッセージを表示し、入力をエスケープする", async () => {
+    const empty = await render(
+      renderEventsPage(
+        { range: makeRange("7"), sort: "newest", language: "ja", events: [] },
+        "7",
+      ),
+    );
+    expect(empty).toContain("イベント告知はまだありません");
+    expect(empty).not.toMatch(/NaN|undefined/);
+
+    const enEmpty = await render(
+      renderEventsPage(
+        { range: makeRange("7"), sort: "newest", language: "en", events: [] },
+        "7",
+      ),
+    );
+    expect(enEmpty).toContain("英語のイベント告知はまだありません");
+
+    const escaped = await render(
+      renderEventsPage(
+        makeEventsData({
+          events: [
+            makeAnnouncement({
+              excerpt: "<script>alert(1)</script>",
+              url: "javascript:alert(1)",
+            }),
+          ],
+        }),
+        "30",
+      ),
+    );
+    expect(escaped).not.toContain("<script>alert(1)</script>");
+    expect(escaped).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(escaped).not.toContain("javascript:alert(1)");
+  });
+});
+
+describe("renderRankingPage", () => {
+  it("期間内の発言数ランキングと期間リンクを表示する", async () => {
+    const out = await render(renderRankingPage(makeRankingData(), "30"));
+    expect(out).toContain("<h1>発言数ランキング</h1>");
     expect(out).toContain("Alice");
     expect(out).toContain("Bob");
-    expect(out).toContain("28 / 30日");
-    expect(out).toContain("12 / 30日");
     expect(out).toContain("1,842");
     expect(out).toContain("300");
-    expect(out).toContain("平均間隔");
-    expect(out).toContain("約1.1日");
-    expect(out).toContain("約2.5日");
+    expect(out).toContain("28日");
+    expect(out).toContain("12日");
     expect(out).toContain(
-      '<a href="/regulars" class="active" aria-current="page">常連</a>',
+      'src="https://cdn.discordapp.com/avatars/u1/abc.png?size=128"',
     );
+    expect(out).toContain('class="avatar-img" data-avatar-img');
+    expect(out).toContain('loading="lazy"');
+    expect(out).toContain('alt=""');
+    expect(out).not.toContain("常連");
+    expect(out).not.toContain("平均間隔");
+    expect(out).toContain(
+      '<a href="/ranking" class="active" aria-current="page">ランキング</a>',
+    );
+    expect(out).toContain('href="/ranking?days=7"');
+    expect(out).toContain(
+      '<a href="/ranking?days=30" class="active" aria-current="true">30日</a>',
+    );
+    expect(out).toContain('href="/ranking?days=90"');
+    expect(out).toContain('href="/ranking?days=all"');
   });
 
-  it("平均間隔が null の人は — を表示する", async () => {
+  it("0件のときは空メッセージを表示する", async () => {
     const out = await render(
-      renderRegularsPage({
-        regularCount: 1,
-        regulars: [
-          {
-            userId: "u3",
-            displayName: "Carol",
-            activeDays: 10,
-            messageCount: 0,
-            averageIntervalDays: null,
-          },
-        ],
-      }),
+      renderRankingPage({ range: makeRange("7"), ranking: [] }, "7"),
     );
-    expect(out).toContain("Carol");
-    expect(out).toContain("10 / 30日");
-    expect(out).toContain(">—</td>");
-    expect(out).not.toMatch(/NaN|undefined/);
-  });
-
-  it("0件のときは基準と空メッセージを表示する", async () => {
-    const out = await render(
-      renderRegularsPage({ regularCount: 0, regulars: [] }),
-    );
-    expect(out).toContain("直近30日で10日以上");
-    expect(out).toContain("常連はまだいません");
+    expect(out).toContain("発言データがまだありません");
     expect(out).not.toMatch(/NaN|undefined/);
   });
 
   it("表示名を HTML エスケープする", async () => {
     const out = await render(
-      renderRegularsPage({
-        regularCount: 1,
-        regulars: [
-          {
-            userId: "evil",
-            displayName: "<img src=x onerror=alert(1)>",
-            activeDays: 30,
-            messageCount: 1,
-            averageIntervalDays: 1,
-          },
-        ],
-      }),
+      renderRankingPage(
+        {
+          range: makeRange("30"),
+          ranking: [
+            {
+              userId: "evil",
+              displayName: "<img src=x onerror=alert(1)>",
+              avatarUrl: "javascript:alert(1)",
+              activeDays: 30,
+              messageCount: 1,
+            },
+          ],
+        },
+        "30",
+      ),
     );
     expect(out).not.toContain("<img src=x onerror=alert(1)>");
     expect(out).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(out).not.toMatch(/<img\b/i);
+    expect(out).not.toContain("javascript:alert(1)");
+  });
+
+  it("Discord CDN 以外のアバターURLは画像にせず頭文字を表示する", async () => {
+    const out = await render(
+      renderRankingPage(
+        {
+          range: makeRange("30"),
+          ranking: [
+            {
+              userId: "evil",
+              displayName: "Evil",
+              avatarUrl: "https://evil.example/avatar.png",
+              activeDays: 30,
+              messageCount: 1,
+            },
+            {
+              userId: "js",
+              displayName: "Script",
+              avatarUrl: "javascript:alert(1)",
+              activeDays: 30,
+              messageCount: 1,
+            },
+          ],
+        },
+        "30",
+      ),
+    );
+    expect(out).not.toMatch(/<img\b/i);
+    expect(out).not.toContain("evil.example");
+    expect(out).not.toContain("javascript:alert(1)");
+    expect(out).toContain(
+      '<span class="avatar" aria-hidden="true">E</span>',
+    );
+    expect(out).toContain(
+      '<span class="avatar" aria-hidden="true">S</span>',
+    );
   });
 });
 
@@ -637,7 +863,7 @@ describe("renderDailyPage", () => {
     expect(out).toContain("発言者 25人");
     expect(out).toContain("発言者 0人");
     expect(out).toContain("クリスマスイベント開催");
-    expect(out).toContain("リアクション 120");
+    expect(out).toContain("リアクションした人数 100人");
     expect(out.match(/この日の告知はありません/g) ?? []).toHaveLength(2);
     expect(out).toContain(
       '<a href="/daily?days=7" class="active" aria-current="true">7日</a>',
@@ -672,7 +898,6 @@ describe("renderDailyPage", () => {
               date: "2026-12-25",
               messageCount: 10,
               activeUsers: 3,
-              announcementReactionCount: 5,
             },
           ],
           announcementsByDate: {
@@ -681,6 +906,7 @@ describe("renderDailyPage", () => {
                 messageId: "1",
                 excerpt: "<script>alert(1)</script>",
                 reactionCount: 5,
+                uniqueReactors: 4,
               },
             ],
           },
@@ -690,6 +916,7 @@ describe("renderDailyPage", () => {
     );
     expect(out).not.toContain("<script>alert(1)</script>");
     expect(out).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
-    expect(out).not.toMatch(/<script\b/i);
+    expect(out).not.toContain("<script>alert(1)");
+    expect(out.match(/<script\b/g) ?? []).toHaveLength(2);
   });
 });

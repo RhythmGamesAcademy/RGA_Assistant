@@ -12,6 +12,7 @@ from tools.backfill_activity import create_client, main, run_backfill
 
 ACTIVITY_GUILD_ID = 1
 ANNOUNCE_CHANNEL_ID = 200
+EVENT_CHANNEL_ID = 250
 POSTED_AT = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)
 
 
@@ -60,7 +61,9 @@ def make_config(**overrides) -> Config:
         meeting_log_window=timedelta(hours=72),
         analytics_database_url="postgresql://example.invalid/analytics",
         activity_guild_id=ACTIVITY_GUILD_ID,
-        announce_channel_id=ANNOUNCE_CHANNEL_ID,
+        announce_channel_ids=(ANNOUNCE_CHANNEL_ID,),
+        event_channel_ids=(),
+        english_channel_ids=(),
         activity_role_ids=(),
         activity_excluded_channel_ids=(),
     )
@@ -105,8 +108,17 @@ class FakeAnalyticsDatabase:
     def _record(self, name: str, args: tuple = (), kwargs=None) -> None:
         self.calls.append((name, args, kwargs or {}))
 
-    async def upsert_user(self, user_id: int, display_name: str) -> None:
-        self._record("upsert_user", (user_id, display_name))
+    async def upsert_user(
+        self,
+        user_id: int,
+        display_name: str,
+        avatar_url: str | None = None,
+    ) -> None:
+        self._record(
+            "upsert_user",
+            (user_id, display_name),
+            {"avatar_url": avatar_url},
+        )
 
     async def record_message(self, **kwargs) -> None:
         self._record("record_message", (), kwargs)
@@ -176,9 +188,13 @@ class FakeChannel:
         archived=(),
         history_error: Exception | None = None,
         archived_error: Exception | None = None,
+        name: str | None = None,
+        parent=None,
     ) -> None:
         self.id = channel_id
         self.parent_id = parent_id
+        self.name = name
+        self.parent = parent
         self._messages = list(messages)
         self.threads = list(threads)
         self._archived = list(archived)
@@ -437,6 +453,42 @@ class BackfillActivityTests(unittest.TestCase):
             [11],
         )
 
+    def test_event_channel_body_is_imported_as_event_kind(self) -> None:
+        config = make_config(event_channel_ids=(EVENT_CHANNEL_ID,))
+        event = FakeChannel(EVENT_CHANNEL_ID)
+        event._messages = [
+            make_message(
+                message_id=30,
+                channel=event,
+                author=make_author(
+                    user_id=2003, display_name="イベントBot", bot=True
+                ),
+                content="イベント告知",
+                reactions=[
+                    FakeReaction(
+                        "🎉",
+                        [make_author(user_id=1001, display_name="Alice")],
+                    )
+                ],
+            )
+        ]
+        guild = FakeGuild(ACTIVITY_GUILD_ID, text_channels=[event])
+
+        code, database, _client, _pool, _urls = self.run_with_fakes(
+            config, guild=guild
+        )
+
+        self.assertEqual(code, 0)
+        recorded = database.calls_named("record_announcement")
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][1]["message_id"], 30)
+        self.assertEqual(recorded[0][1]["kind"], "event")
+        self.assertEqual(recorded[0][1]["language"], "ja")
+        self.assertEqual(
+            database.calls_named("replace_announcement_reactions"),
+            [((30, [(1001, "🎉", "Alice")]), {})],
+        )
+
     def test_forbidden_channel_is_skipped_and_others_continue(
         self,
     ) -> None:
@@ -626,6 +678,81 @@ class BackfillActivityTests(unittest.TestCase):
             [60],
         )
 
+    def test_messages_before_analytics_start_are_skipped(self) -> None:
+        config = make_config()
+        channel = FakeChannel(85, name="talkroom-1")
+        channel._messages = [
+            make_message(
+                message_id=85,
+                channel=channel,
+                created_at=datetime(
+                    2026, 8, 11, 14, 59, tzinfo=timezone.utc
+                ),
+            ),
+            make_message(
+                message_id=86,
+                channel=channel,
+                created_at=datetime(
+                    2026, 8, 12, 0, 0, tzinfo=timezone(timedelta(hours=9))
+                ),
+            ),
+        ]
+        guild = FakeGuild(ACTIVITY_GUILD_ID, text_channels=[channel])
+
+        code, database, _client, _pool, _urls = self.run_with_fakes(
+            config, guild=guild
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [
+                kwargs["message_id"]
+                for _args, kwargs in database.calls_named(
+                    "record_message"
+                )
+            ],
+            [86],
+        )
+
+    def test_ticket_and_closed_channels_are_skipped_by_default(self) -> None:
+        config = make_config()
+        ticket = FakeChannel(70, name="ticket-0042")
+        closed = FakeChannel(71, name="closed-0004")
+        ticket_thread = FakeChannel(72, parent_id=70, name="相談")
+        ticket_thread.parent = ticket
+        ticket.threads = [ticket_thread]
+        ok = FakeChannel(80, name="talkroom-1")
+        for channel, message_id in (
+            (ticket, 70),
+            (closed, 71),
+            (ticket_thread, 72),
+            (ok, 80),
+        ):
+            channel._messages = [
+                make_message(message_id=message_id, channel=channel)
+            ]
+        guild = FakeGuild(
+            ACTIVITY_GUILD_ID, text_channels=[ticket, closed, ok]
+        )
+
+        code, database, _client, _pool, _urls = self.run_with_fakes(
+            config, guild=guild
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(ticket.history_calls, [])
+        self.assertEqual(closed.history_calls, [])
+        self.assertEqual(ticket_thread.history_calls, [])
+        self.assertEqual(
+            [
+                kwargs["message_id"]
+                for _args, kwargs in database.calls_named(
+                    "record_message"
+                )
+            ],
+            [80],
+        )
+
     def test_excluded_announcement_channel_still_backfills_announcements_only(
         self,
     ) -> None:
@@ -699,7 +826,7 @@ class BackfillActivityTests(unittest.TestCase):
         )
         self.assertEqual(
             database.calls_named("upsert_user"),
-            [((1001, "Alice"), {})],
+            [((1001, "Alice"), {"avatar_url": None})],
         )
 
     def test_message_write_failure_counts_failure_and_returns_1(

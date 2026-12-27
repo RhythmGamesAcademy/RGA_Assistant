@@ -11,9 +11,9 @@ from discord.ext import tasks
 from psycopg_pool import AsyncConnectionPool
 
 from analytics import (
+    ANNOUNCEMENT_SYNC_DAYS,
     ActivityCommands,
     AnalyticsTracker,
-    REGULAR_WINDOW_DAYS,
 )
 from analytics_database import AnalyticsDatabase
 from config import Config, load_config
@@ -718,13 +718,17 @@ class RGAAssistant(discord.Client):
             int(self.config.meeting_log_interval.total_seconds() // 3600),
         )
         logger.info(
-            "Activity analytics feature: %s; guild=%s; announce channel=%s; "
-            "allowed roles=%s; excluded channels=%s",
+            "Activity analytics feature: %s; guild=%s; announce channels=%s; "
+            "event channels=%s; english channels=%s; allowed roles=%s; "
+            "excluded channels=%s; excluded prefixes=%s",
             "enabled" if self.analytics_database is not None else "disabled",
             self.config.activity_guild_id,
-            self.config.announce_channel_id,
+            self.config.announce_channel_ids,
+            self.config.event_channel_ids,
+            self.config.english_channel_ids,
             self.config.activity_role_ids,
             self.config.activity_excluded_channel_ids,
+            self.config.activity_excluded_channel_prefixes,
         )
         scanned = 0
         for guild in self.guilds:
@@ -748,7 +752,7 @@ class RGAAssistant(discord.Client):
                 )
             else:
                 since = datetime.now(timezone.utc) - timedelta(
-                    days=REGULAR_WINDOW_DAYS
+                    days=ANNOUNCEMENT_SYNC_DAYS
                 )
                 try:
                     await self.analytics_tracker.sync_recent_announcements(

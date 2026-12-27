@@ -5,11 +5,12 @@ Usage (run from the repository root):
     python -m tools.backfill_activity
 
 The target guild is fixed by ``RGA_ACTIVITY_GUILD_ID``. All accessible text
-channels (including the announcement channel) and forum threads (active and
-archived) are scanned, deduplicated, and passed to ``AnalyticsTracker``.
-Excluded channel IDs only exclude activity messages; top-level messages in the
-announcement channel body are still imported as announcements.
-Message bodies and user names are never logged; only counts and IDs are.
+channels (including announcement and event channels) and forum threads
+(active and archived) are scanned, deduplicated, and passed to
+``AnalyticsTracker``. Excluded channel IDs only exclude activity messages;
+top-level messages in announcement and event channel bodies are still imported
+as announcements (regular or event respectively). Message bodies and user names
+are never logged; only counts and IDs are.
 """
 
 import argparse
@@ -23,8 +24,11 @@ import discord
 
 from analytics import (
     AnalyticsTracker,
+    activity_channel_names,
+    is_before_analytics_start,
     is_excluded_activity_channel,
     is_normal_message_type,
+    resolve_announcement_kind,
 )
 from analytics_database import AnalyticsDatabase
 from config import Config, load_config
@@ -79,6 +83,10 @@ def _is_excluded(config: Config, channel: Any) -> bool:
         getattr(channel, "id", None),
         getattr(channel, "parent_id", None),
         config.activity_excluded_channel_ids,
+        channel_names=activity_channel_names(channel),
+        excluded_name_prefixes=getattr(
+            config, "activity_excluded_channel_prefixes", ()
+        ),
     )
 
 
@@ -101,6 +109,10 @@ async def _process_channel(
         else:
             stream = history_factory(channel)
         async for message in stream:
+            if is_before_analytics_start(
+                getattr(message, "created_at", None)
+            ):
+                continue
             message_id = getattr(message, "id", None)
             processed = False
             try:
@@ -182,8 +194,12 @@ async def backfill_guild(
 
     for channel in list(getattr(guild, "text_channels", ()) or ()):
         is_announce_body = (
-            config.announce_channel_id is not None
-            and getattr(channel, "id", None) == config.announce_channel_id
+            resolve_announcement_kind(
+                getattr(channel, "id", None),
+                config.announce_channel_ids,
+                config.event_channel_ids,
+            )
+            is not None
         )
         excluded = _is_excluded(config, channel)
         if excluded and not is_announce_body:

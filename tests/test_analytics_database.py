@@ -86,23 +86,55 @@ class AnalyticsDatabaseWriteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await self._count("messages"), 2)
 
-    async def test_upsert_user_updates_display_name(self) -> None:
-        await self.database.upsert_user(30, "太郎")
+    async def test_upsert_user_updates_display_name_and_avatar(self) -> None:
+        await self.database.upsert_user(
+            30, "太郎", avatar_url="https://cdn.discordapp.com/avatars/30/a.png"
+        )
         await self.database.upsert_user(30, "太郎（更新）")
         self.assertEqual(await self._count("users"), 1)
-        rows = await self._fetch_all("SELECT user_id, display_name FROM users")
+        rows = await self._fetch_all(
+            "SELECT user_id, display_name, avatar_url FROM users"
+        )
         self.assertEqual(rows[0]["user_id"], 30)
         self.assertEqual(rows[0]["display_name"], "太郎（更新）")
+        self.assertEqual(
+            rows[0]["avatar_url"], "https://cdn.discordapp.com/avatars/30/a.png"
+        )
+
+        await self.database.upsert_user(
+            30, "太郎（更新）", avatar_url="https://cdn.discordapp.com/avatars/30/b.png"
+        )
+        rows = await self._fetch_all("SELECT avatar_url FROM users")
+        self.assertEqual(
+            rows[0]["avatar_url"], "https://cdn.discordapp.com/avatars/30/b.png"
+        )
 
     async def test_update_user_display_name_does_not_create_user(self) -> None:
         await self.database.update_user_display_name(30, "未登録")
         self.assertEqual(await self._count("users"), 0)
 
-        await self.database.upsert_user(30, "太郎")
+        await self.database.upsert_user(
+            30, "太郎", avatar_url="https://cdn.discordapp.com/avatars/30/a.png"
+        )
         await self.database.update_user_display_name(30, "花子")
-        rows = await self._fetch_all("SELECT user_id, display_name FROM users")
+        rows = await self._fetch_all(
+            "SELECT display_name, avatar_url FROM users"
+        )
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["display_name"], "花子")
+        self.assertEqual(
+            rows[0]["avatar_url"], "https://cdn.discordapp.com/avatars/30/a.png"
+        )
+
+        await self.database.update_user_display_name(
+            30,
+            "花子",
+            avatar_url="https://cdn.discordapp.com/avatars/30/b.png",
+        )
+        rows = await self._fetch_all("SELECT avatar_url FROM users")
+        self.assertEqual(
+            rows[0]["avatar_url"], "https://cdn.discordapp.com/avatars/30/b.png"
+        )
 
     async def test_record_announcement_is_idempotent(self) -> None:
         posted_at = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)
@@ -325,6 +357,8 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
         channel_id: int = 40,
         author_id: int = 50,
         author_name: str = "告知主",
+        kind: str = "announcement",
+        language: str = "ja",
     ) -> None:
         await self.database.record_announcement(
             message_id=message_id,
@@ -333,6 +367,8 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
             author_name=author_name,
             posted_at=posted_at,
             excerpt=excerpt,
+            kind=kind,
+            language=language,
         )
 
     async def _seed_announcements(self) -> None:
@@ -343,7 +379,7 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._add_announcement(
             message_id=4002,
-            posted_at=datetime(2026, 12, 25, 14, 59, tzinfo=timezone.utc),
+            posted_at=datetime(2026, 12, 25, 13, 0, tzinfo=timezone.utc),
             excerpt="12月25日",
         )
         await self._add_announcement(
@@ -512,20 +548,22 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_regulars_count_window_and_ordering(self) -> None:
+    async def test_fetch_message_ranking_orders_by_message_count(self) -> None:
         today = date(2026, 12, 26)
+        start_date = today - timedelta(days=29)
+        avatar_202 = "https://cdn.discordapp.com/avatars/202/x.png?size=128"
         await self.database.upsert_user(201, "先輩")
-        await self.database.upsert_user(202, "多弁")
+        await self.database.upsert_user(202, "多弁", avatar_url=avatar_202)
         await self.database.upsert_user(204, "同点")
         await self.database.upsert_user(205, "九日")
 
         base = datetime(2026, 12, 26, 3, 0, tzinfo=timezone.utc)
 
-        # 201: 11 active days, 11 messages -> regular, first by active_days.
+        # 201: 11 messages in the window.
         for offset in range(11):
             await self._add_message(user_id=201, posted_at=base - timedelta(days=offset))
 
-        # 202: 10 active days, 12 messages -> second by message_count.
+        # 202: 12 messages in the window.
         for offset in range(10):
             await self._add_message(user_id=202, posted_at=base - timedelta(days=offset))
         await self._add_message(
@@ -535,17 +573,17 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
             user_id=202, posted_at=datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
         )
 
-        # 203: unregistered user, 10 active days, 10 messages -> display_name
-        # falls back to user_id::text; ties with 204, ordered by user_id.
+        # 203: unregistered user, 10 messages -> display_name falls back to
+        # user_id::text; ties with 204, ordered by user_id.
         for offset in range(10):
             await self._add_message(user_id=203, posted_at=base - timedelta(days=offset))
 
-        # 204: 10 active days, 10 messages.
+        # 204: 10 messages.
         for offset in range(10):
             await self._add_message(user_id=204, posted_at=base - timedelta(days=offset))
 
-        # 205: 8 active days in 12/19-12/26 + JST 11/27 (today - 29) = 9
-        # active days. The JST 11/26 message is outside the 30-day window.
+        # 205: 8 messages in 12/19-12/26 + JST 11/27 (today - 29) = 9 messages.
+        # The JST 11/26 message is outside the 30-day window.
         for offset in range(8):
             await self._add_message(user_id=205, posted_at=base - timedelta(days=offset))
         await self._add_message(
@@ -557,7 +595,7 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
             posted_at=datetime(2026, 11, 26, 14, 59, tzinfo=timezone.utc),
         )
 
-        # Other guild: 10 active days must not affect guild 10.
+        # Other guild's messages must not affect guild 10.
         for offset in range(10):
             await self._add_message(
                 user_id=206,
@@ -565,43 +603,158 @@ class AnalyticsDatabaseReadTests(unittest.IsolatedAsyncioTestCase):
                 guild_id=99,
             )
 
-        self.assertEqual(await self.database.count_regulars(10, today), 4)
-
         expected = [
-            {
-                "user_id": 201,
-                "display_name": "先輩",
-                "active_days": 11,
-                "message_count": 11,
-            },
             {
                 "user_id": 202,
                 "display_name": "多弁",
-                "active_days": 10,
+                "avatar_url": avatar_202,
                 "message_count": 12,
+            },
+            {
+                "user_id": 201,
+                "display_name": "先輩",
+                "avatar_url": None,
+                "message_count": 11,
             },
             {
                 "user_id": 203,
                 "display_name": "203",
-                "active_days": 10,
+                "avatar_url": None,
                 "message_count": 10,
             },
             {
                 "user_id": 204,
                 "display_name": "同点",
-                "active_days": 10,
+                "avatar_url": None,
                 "message_count": 10,
             },
+            {
+                "user_id": 205,
+                "display_name": "九日",
+                "avatar_url": None,
+                "message_count": 9,
+            },
         ]
-        self.assertEqual(await self.database.fetch_regulars(10, today), expected)
         self.assertEqual(
-            await self.database.fetch_regulars(10, today, limit=2),
+            await self.database.fetch_message_ranking(
+                10, start_date, today
+            ),
+            expected,
+        )
+        self.assertEqual(
+            await self.database.fetch_message_ranking(
+                10, start_date, today, limit=2
+            ),
             expected[:2],
         )
         self.assertEqual(
-            await self.database.fetch_regulars(10, today, limit=3),
+            await self.database.fetch_message_ranking(
+                10, start_date, today, limit=3
+            ),
             expected[:3],
         )
+
+    async def test_fetch_announcements_merges_within_one_hour_and_filters_language(
+        self,
+    ) -> None:
+        # Channel 40 (ja): 5001 + 5002 are 30 minutes apart (merged),
+        # 5003 is 61 minutes after 5002 (new group).
+        await self._add_announcement(
+            message_id=5001,
+            posted_at=datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc),
+            excerpt="日本語1",
+        )
+        await self._add_announcement(
+            message_id=5002,
+            posted_at=datetime(2026, 12, 25, 16, 30, tzinfo=timezone.utc),
+            excerpt="日本語1補足",
+        )
+        await self._add_announcement(
+            message_id=5003,
+            posted_at=datetime(2026, 12, 25, 17, 31, tzinfo=timezone.utc),
+            excerpt="日本語2",
+        )
+        # Channel 41 (en): 5004 + 5005 are 10 minutes apart (merged).
+        await self._add_announcement(
+            message_id=5004,
+            posted_at=datetime(2026, 12, 25, 16, 10, tzinfo=timezone.utc),
+            excerpt="English 1",
+            channel_id=41,
+            language="en",
+        )
+        await self._add_announcement(
+            message_id=5005,
+            posted_at=datetime(2026, 12, 25, 16, 20, tzinfo=timezone.utc),
+            excerpt="English 1 follow-up",
+            channel_id=41,
+            language="en",
+        )
+        # Reactions across the merged ja group.
+        await self.database.add_reaction(
+            message_id=5001, user_id=60, emoji="👍", display_name="U60"
+        )
+        await self.database.add_reaction(
+            message_id=5001, user_id=61, emoji="👍", display_name="U61"
+        )
+        await self.database.add_reaction(
+            message_id=5002, user_id=60, emoji="❤️", display_name="U60"
+        )
+        await self.database.add_reaction(
+            message_id=5002, user_id=62, emoji="👍", display_name="U62"
+        )
+        await self.database.add_reaction(
+            message_id=5003, user_id=60, emoji="👍", display_name="U60"
+        )
+        # Reactions across the merged en group (same user, two emojis).
+        await self.database.add_reaction(
+            message_id=5004, user_id=63, emoji="🎉", display_name="U63"
+        )
+        await self.database.add_reaction(
+            message_id=5005, user_id=63, emoji="🔥", display_name="U63"
+        )
+
+        ja = await self.database.fetch_announcements(
+            10,
+            date(2026, 12, 26),
+            date(2026, 12, 26),
+            language="ja",
+        )
+        self.assertEqual([item["message_id"] for item in ja], [5003, 5001])
+        merged = ja[1]
+        self.assertEqual(merged["posted_at"], datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual(merged["excerpt"], "日本語1")
+        self.assertEqual(merged["reaction_count"], 4)
+        self.assertEqual(merged["unique_reactors"], 3)
+        self.assertEqual(
+            merged["reactions"],
+            [
+                {"emoji": "👍", "count": 3},
+                {"emoji": "❤️", "count": 1},
+            ],
+        )
+        self.assertEqual(ja[0]["reaction_count"], 1)
+
+        en = await self.database.fetch_announcements(
+            10,
+            date(2026, 12, 26),
+            date(2026, 12, 26),
+            language="en",
+        )
+        self.assertEqual([item["message_id"] for item in en], [5004])
+        self.assertEqual(en[0]["reaction_count"], 2)
+        self.assertEqual(en[0]["unique_reactors"], 1)
+        self.assertEqual(
+            en[0]["reactions"],
+            [
+                {"emoji": "🎉", "count": 1},
+                {"emoji": "🔥", "count": 1},
+            ],
+        )
+
+        ja_only = await self.database.fetch_announcements_for_day(
+            10, date(2026, 12, 26), language="ja"
+        )
+        self.assertEqual([item["message_id"] for item in ja_only], [5001, 5003])
 
     async def test_fetch_announcements_orders_filters_and_reactions(self) -> None:
         await self._seed_announcements()

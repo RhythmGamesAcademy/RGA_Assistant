@@ -15,9 +15,9 @@ import {
   periodLabel,
   rangeSubtitle,
 } from "./layout.js";
-import { renderRegularTable } from "./regulars.js";
+import { renderRankingTable } from "./ranking.js";
 
-const OVERVIEW_REGULARS_LIMIT = 10;
+const OVERVIEW_RANKING_LIMIT = 10;
 const OVERVIEW_LATEST_LIMIT = 5;
 
 function isWeekend(date: string): boolean {
@@ -61,16 +61,10 @@ function renderDailyChart(daily: readonly DailyPoint[]) {
     if (maxCount > 0 && point.messageCount === maxCount) {
       classes.push("hot");
     }
-    const title =
-      `${formatDateLabel(point.date)} メッセージ ${formatNumber(point.messageCount)}件・発言者 ${formatNumber(point.activeUsers)}人` +
-      (point.announcementReactionCount > 0
-        ? `・告知リアクション ${formatNumber(point.announcementReactionCount)}件`
-        : "");
-    return html`<div class="bar-wrap" title="${title}">${
-      point.announcementReactionCount > 0
-        ? html`<span class="ann-dot" title="告知あり（リアクション ${formatNumber(point.announcementReactionCount)}件）">📣</span>`
-        : ""
-    }<div class="${classes.join(" ")}" style="height:${height}%"></div></div>`;
+    const title = `${formatDateLabel(point.date)} メッセージ ${formatNumber(point.messageCount)}件・発言者 ${formatNumber(point.activeUsers)}人`;
+    return html`<div class="bar-wrap" title="${title}"><div class="${classes.join(
+      " ",
+    )}" style="height:${height}%"></div></div>`;
   });
   const axis =
     daily.length > 2
@@ -82,15 +76,14 @@ function renderDailyChart(daily: readonly DailyPoint[]) {
       : daily;
   const minWidth = `${daily.length * 8}px`;
   return html`<div class="chart-scroll">
-<div class="chart" role="img" aria-label="日別のメッセージ数と告知リアクション数の推移" style="min-width:${minWidth}">${bars}</div>
+<div class="chart" role="img" aria-label="日別のメッセージ数の推移" style="min-width:${minWidth}">${bars}</div>
 <div class="chart-axis" style="min-width:${minWidth}">${axis.map(
     (point) => html`<span>${formatShortDate(point.date)}</span>`,
   )}</div>
 </div>
 <div class="legend">
-  <span><i style="background:#c7d2fe"></i>平日</span>
-  <span><i style="background:#fbcfe8"></i>土日</span>
-  <span>📣 告知あり</span>
+  <span><i></i>平日</span>
+  <span><i class="weekend"></i>土日</span>
 </div>`;
 }
 
@@ -112,20 +105,21 @@ function renderHeatmap(data: OverviewData) {
       if (!cell || cell.average === null || cell.count <= 0) {
         return html`<td class="blank">—</td>`;
       }
-      const title = `${weekdayLabel}曜 ${bucketLabel(bucket)} 平均 ${formatAverage(cell.average)}件（告知${cell.count}件）`;
+      const title = `${weekdayLabel}曜 ${bucketLabel(bucket)} 1日あたり平均 ${formatAverage(cell.average)}件（${cell.count}日分）`;
       return html`<td class="${heatLevel(cell.average, maxAverage)}" title="${title}">${formatAverage(cell.average)}</td>`;
     });
     return html`<tr><th scope="row">${weekdayLabel}</th>${cells}</tr>`;
   });
-  return html`<table class="heat" aria-label="告知反応ヒートマップ">
+  return html`<table class="heat" aria-label="活動量ヒートマップ">
 <thead><tr><th></th>${BUCKET_LABELS.map(
     (label) => html`<th scope="col">${label}</th>`,
   )}</tr></thead>
 <tbody>${rows}</tbody>
 </table>
 <div class="legend">
-  <span>色が濃いほど反応が多い</span>
-  <span>— は告知の実績なし</span>
+  <span>色が濃いほどメッセージ数が多い</span>
+  <span>— はデータなし</span>
+  <span>1日あたり平均メッセージ数を表示</span>
 </div>`;
 }
 
@@ -135,21 +129,12 @@ function renderLatestAnnouncements(data: OverviewData) {
     return html`<p class="empty">告知はまだありません</p>`;
   }
   return html`<div class="table-wrap"><table class="data">
-<thead><tr><th>投稿日時</th><th>内容</th><th>リアクション</th><th>ユニーク</th></tr></thead>
+<thead><tr><th>投稿日時</th><th>内容</th></tr></thead>
 <tbody>${latest.map((item) => {
     const dt = jstDateTime(item.postedAt);
-    const topReaction = item.reactions.reduce<
-      { emoji: string; count: number } | undefined
-    >(
-      (best, reaction) =>
-        best === undefined || reaction.count > best.count ? reaction : best,
-      undefined,
-    );
     return html`<tr>
 <td class="nowrap"><time datetime="${item.postedAt}">${dt.label}</time></td>
 <td><div class="ann-title" title="${item.excerpt}">${item.excerpt}</div></td>
-<td><span class="rate">${formatNumber(item.reactionCount)}</span>${topReaction !== undefined ? html` <span>${topReaction.emoji}</span>` : ""}</td>
-<td class="nowrap">${formatNumber(item.uniqueReactors)}人</td>
 </tr>`;
   })}</tbody>
 </table></div>`;
@@ -175,13 +160,17 @@ export function renderOverviewPage(
       : `${weekdayLabel}曜 ${bucketLabel(bestSlot.bucket)}`;
   const bestSlotSub =
     bestSlot === null || bestSlot.average === null
-      ? "告知の実績がまだありません"
-      : `平均 ${formatAverage(bestSlot.average)}件 / 告知`;
+      ? "データがまだありません"
+      : `1日あたり平均 ${formatAverage(bestSlot.average)}件`;
 
   const topDayText =
     data.topDay === null
       ? ""
       : `・最多 ${formatDateLabel(data.topDay.date)}（${formatNumber(data.topDay.messageCount)}件）`;
+  const averagePerDayText =
+    data.averageMessagesPerDay === null
+      ? "—"
+      : `${formatAverage(data.averageMessagesPerDay)}`;
 
   return pageLayout(
     "概要",
@@ -198,24 +187,24 @@ export function renderOverviewPage(
   <div class="kpi">
     <div class="k-label">メッセージ数（${periodLabel(selected)}）</div>
     <div class="k-value">${formatNumber(data.messageCount)}<small>件</small></div>
-    <div class="k-sub">発言者 ${formatNumber(data.activeUsers)}人${topDayText}</div>
+    <div class="k-sub">投稿ベースの合計${topDayText}</div>
   </div>
   <div class="kpi">
-    <div class="k-label">常連</div>
-    <div class="k-value">${formatNumber(data.regularCount)}<small>人</small></div>
-    <div class="k-sub">直近30日（固定）で10日以上発言した人</div>
+    <div class="k-label">発言者数</div>
+    <div class="k-value">${formatNumber(data.activeUsers)}<small>人</small></div>
+    <div class="k-sub">期間内に1回以上発言した人</div>
   </div>
   <div class="kpi">
-    <div class="k-label">告知の平均リアクション</div>
+    <div class="k-label">1日平均メッセージ数</div>
     <div class="k-value">${
-      data.averageReactionCount === null
+      data.averageMessagesPerDay === null
         ? "—"
-        : html`${formatAverage(data.averageReactionCount)}<small>件</small>`
+        : html`${averagePerDayText}<small>件</small>`
     }</div>
-    <div class="k-sub">告知 ${formatNumber(data.announcementCount)}件の平均</div>
+    <div class="k-sub">${formatNumber(data.daily.length)}日分の平均</div>
   </div>
   <div class="kpi">
-    <div class="k-label">反応のいい投稿時間帯</div>
+    <div class="k-label">活発な時間帯</div>
     <div class="k-value k-value-slot">${bestSlotText}</div>
     <div class="k-sub">${bestSlotSub}</div>
   </div>
@@ -224,25 +213,25 @@ export function renderOverviewPage(
 <div class="grid">
   <section class="panel">
     <h2>日別の活動量</h2>
-    <p class="p-sub">棒 = メッセージ数、上のマーク = その日の告知リアクション数</p>
+    <p class="p-sub">棒 = メッセージ数（対象ギルド全体・Bot/Webhook を除く）</p>
     ${renderDailyChart(data.daily)}
   </section>
   <section class="panel">
-    <h2>告知反応ヒートマップ</h2>
-    <p class="p-sub">曜日 × 時間帯ごとの平均リアクション数（選択期間の告知）</p>
+    <h2>活動量ヒートマップ</h2>
+    <p class="p-sub">曜日 × 時間帯ごとの1日あたり平均メッセージ数（選択期間）</p>
     ${renderHeatmap(data)}
   </section>
 </div>
 
 <div class="grid-even">
   <section class="panel">
-    <h2>常連ランキング</h2>
-    <p class="p-sub">直近30日（固定）で10日以上発言した人（${formatNumber(data.regularCount)}人）</p>
-    ${renderRegularTable(data.regulars.slice(0, OVERVIEW_REGULARS_LIMIT))}
-    <a class="more-link" href="/regulars">常連をすべて見る →</a>
+    <h2>発言数ランキング</h2>
+    <p class="p-sub">期間内の発言数トップ（${formatNumber(data.ranking.length)}人表示）</p>
+    ${renderRankingTable(data.ranking.slice(0, OVERVIEW_RANKING_LIMIT))}
+    <a class="more-link" href="/ranking?days=${selected}">ランキングをすべて見る →</a>
   </section>
   <section class="panel">
-    <h2>告知の反応一覧</h2>
+    <h2>告知一覧</h2>
     <p class="p-sub">アナウンスチャンネルの投稿（新しい順）</p>
     ${renderLatestAnnouncements(data)}
     <a class="more-link" href="/announcements">告知分析をすべて見る →</a>

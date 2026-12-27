@@ -6,24 +6,48 @@ import discord
 from analytics import (
     EXCERPT_MAX_LENGTH,
     JST,
-    REGULAR_MIN_ACTIVE_DAYS,
-    REGULAR_WINDOW_DAYS,
-    average_interval_days,
     emoji_key,
     has_activity_permission,
+    is_before_analytics_start,
     is_normal_message_type,
     make_excerpt,
     parse_jst_date,
+    resolve_announcement_kind,
+    resolve_announcement_language,
     to_jst_date,
 )
+from analytics_database import ANALYTICS_START_DATE, clamp_analytics_start_date
 
 
 class AnalyticsHelperTests(unittest.TestCase):
     def test_constants_match_specification(self) -> None:
         self.assertEqual(JST.utcoffset(None), timedelta(hours=9))
-        self.assertEqual(REGULAR_WINDOW_DAYS, 30)
-        self.assertEqual(REGULAR_MIN_ACTIVE_DAYS, 10)
         self.assertEqual(EXCERPT_MAX_LENGTH, 120)
+
+    def test_analytics_starts_at_2026_08_12_00_00_jst(self) -> None:
+        self.assertEqual(ANALYTICS_START_DATE, date(2026, 8, 12))
+        self.assertEqual(
+            clamp_analytics_start_date(None), ANALYTICS_START_DATE
+        )
+        self.assertEqual(
+            clamp_analytics_start_date(date(2026, 7, 1)),
+            ANALYTICS_START_DATE,
+        )
+        self.assertEqual(
+            clamp_analytics_start_date(date(2026, 9, 1)),
+            date(2026, 9, 1),
+        )
+        self.assertTrue(
+            is_before_analytics_start(
+                datetime(2026, 8, 11, 23, 59, tzinfo=JST)
+            )
+        )
+        self.assertFalse(
+            is_before_analytics_start(
+                datetime(2026, 8, 12, 0, 0, tzinfo=JST)
+            )
+        )
+        self.assertFalse(is_before_analytics_start(None))
 
     def test_to_jst_date_uses_jst_day_boundary(self) -> None:
         self.assertEqual(
@@ -53,11 +77,15 @@ class AnalyticsHelperTests(unittest.TestCase):
         self.assertEqual(len(excerpt), 120)
         self.assertEqual(excerpt, "あ" * 119 + "…")
 
-    def test_average_interval_days_rounds_to_one_decimal(self) -> None:
-        self.assertEqual(average_interval_days(28), 1.1)
-        self.assertEqual(average_interval_days(24), 1.3)
-        self.assertEqual(average_interval_days(10), 3.0)
-        self.assertIsNone(average_interval_days(0))
+    def test_resolve_announcement_kind_and_language(self) -> None:
+        self.assertEqual(
+            resolve_announcement_kind(10, (10,), (20,)), "announcement"
+        )
+        self.assertEqual(resolve_announcement_kind(20, (10,), (20,)), "event")
+        self.assertIsNone(resolve_announcement_kind(30, (10,), (20,)))
+        self.assertEqual(resolve_announcement_language(20, (20,)), "en")
+        self.assertEqual(resolve_announcement_language(10, (20,)), "ja")
+        self.assertEqual(resolve_announcement_language(10, ()), "ja")
 
     def test_emoji_key_handles_unicode_and_custom_emoji(self) -> None:
         self.assertEqual(emoji_key("👍"), "👍")

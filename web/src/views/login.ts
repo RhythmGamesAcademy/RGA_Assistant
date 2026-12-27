@@ -1,7 +1,12 @@
 import { html } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import { DOCUMENT_STYLES } from "./layout.js";
+import {
+  DOCUMENT_STYLES,
+  THEME_INIT_SCRIPT,
+  THEME_TOGGLE_SCRIPT,
+  themeToggleButton,
+} from "./layout.js";
 
 export function renderLoginPage(
   errorMessage?: string,
@@ -11,10 +16,13 @@ export function renderLoginPage(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>ログイン | RGA 運営ダッシュボード</title>
+${THEME_INIT_SCRIPT}
 ${DOCUMENT_STYLES}
 </head>
 <body>
+${themeToggleButton("login-theme-toggle")}
 <main class="login-wrap">
   <section class="login-card">
     <div class="brand-mark" aria-hidden="true">R</div>
@@ -26,6 +34,7 @@ ${DOCUMENT_STYLES}
     <a class="login-button" href="/auth/login">Discord でログイン</a>
   </section>
 </main>
+${THEME_TOGGLE_SCRIPT}
 </body>
 </html>`;
 }

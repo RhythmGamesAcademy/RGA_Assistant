@@ -5,13 +5,14 @@ from unittest import mock
 
 import discord
 
-from analytics import AnalyticsTracker
+from analytics import JST, AnalyticsTracker
 from config import Config
 from main import RGAAssistant
 
 ACTIVITY_GUILD_ID = 1
 OTHER_GUILD_ID = 2
 ANNOUNCE_CHANNEL_ID = 200
+EVENT_CHANNEL_ID = 250
 NORMAL_CHANNEL_ID = 300
 EXCLUDED_CHANNEL_ID = 50
 POSTED_AT = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)
@@ -62,7 +63,9 @@ def make_config(**overrides) -> Config:
         meeting_log_window=timedelta(hours=72),
         analytics_database_url="postgresql://example.invalid/analytics",
         activity_guild_id=ACTIVITY_GUILD_ID,
-        announce_channel_id=ANNOUNCE_CHANNEL_ID,
+        announce_channel_ids=(ANNOUNCE_CHANNEL_ID,),
+        event_channel_ids=(),
+        english_channel_ids=(),
         activity_role_ids=(),
         activity_excluded_channel_ids=(EXCLUDED_CHANNEL_ID,),
     )
@@ -77,13 +80,29 @@ class FakeAnalyticsDatabase:
     def _record(self, name: str, args: tuple, kwargs: dict) -> None:
         self.calls.append((name, args, kwargs))
 
-    async def upsert_user(self, user_id: int, display_name: str) -> None:
-        self._record("upsert_user", (user_id, display_name), {})
+    async def upsert_user(
+        self,
+        user_id: int,
+        display_name: str,
+        avatar_url: str | None = None,
+    ) -> None:
+        self._record(
+            "upsert_user",
+            (user_id, display_name),
+            {"avatar_url": avatar_url},
+        )
 
     async def update_user_display_name(
-        self, user_id: int, display_name: str
+        self,
+        user_id: int,
+        display_name: str,
+        avatar_url: str | None = None,
     ) -> None:
-        self._record("update_user_display_name", (user_id, display_name), {})
+        self._record(
+            "update_user_display_name",
+            (user_id, display_name),
+            {"avatar_url": avatar_url},
+        )
 
     async def record_message(self, **kwargs) -> None:
         self._record("record_message", (), kwargs)
@@ -146,12 +165,40 @@ class FailingAnalyticsDatabase:
         raise RuntimeError("analytics database unavailable")
 
 
-def make_author(user_id: int = 1001, display_name: str = "Alice", bot: bool = False):
-    return SimpleNamespace(id=user_id, display_name=display_name, bot=bot)
+class FakeAvatar:
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+
+    def with_size(self, size: int) -> SimpleNamespace:
+        return SimpleNamespace(url=f"{self.base_url}?size={size}")
 
 
-def make_channel(channel_id: int = NORMAL_CHANNEL_ID, parent_id: int | None = None):
-    return SimpleNamespace(id=channel_id, parent_id=parent_id)
+def make_author(
+    user_id: int = 1001,
+    display_name: str = "Alice",
+    bot: bool = False,
+    avatar_url: str | None = None,
+):
+    return SimpleNamespace(
+        id=user_id,
+        display_name=display_name,
+        bot=bot,
+        display_avatar=None if avatar_url is None else FakeAvatar(avatar_url),
+    )
+
+
+def make_channel(
+    channel_id: int = NORMAL_CHANNEL_ID,
+    parent_id: int | None = None,
+    name: str | None = None,
+    parent=None,
+):
+    return SimpleNamespace(
+        id=channel_id,
+        parent_id=parent_id,
+        name=name,
+        parent=parent,
+    )
 
 
 def make_message(
@@ -160,6 +207,8 @@ def make_message(
     guild_id: int | None = ACTIVITY_GUILD_ID,
     channel_id: int = NORMAL_CHANNEL_ID,
     parent_id: int | None = None,
+    channel_name: str | None = None,
+    channel_parent=None,
     author=None,
     webhook_id: int | None = None,
     message_type: discord.MessageType = discord.MessageType.default,
@@ -170,7 +219,9 @@ def make_message(
     return SimpleNamespace(
         id=message_id,
         guild=None if guild_id is None else SimpleNamespace(id=guild_id),
-        channel=make_channel(channel_id, parent_id),
+        channel=make_channel(
+            channel_id, parent_id, name=channel_name, parent=channel_parent
+        ),
         author=author or make_author(),
         webhook_id=webhook_id,
         type=message_type,
@@ -219,12 +270,14 @@ def make_member(
     display_name: str = "Alice",
     bot: bool = False,
     guild_id: int = ACTIVITY_GUILD_ID,
+    avatar_url: str | None = None,
 ):
     return SimpleNamespace(
         id=user_id,
         display_name=display_name,
         bot=bot,
         guild=SimpleNamespace(id=guild_id),
+        display_avatar=None if avatar_url is None else FakeAvatar(avatar_url),
     )
 
 
@@ -258,14 +311,16 @@ class FakeHistoryChannel:
 
 
 class FakeGuild:
-    def __init__(self, guild_id: int, channel=None) -> None:
+    def __init__(self, guild_id: int, channel=None, channels=None) -> None:
         self.id = guild_id
-        self._channel = channel
+        self._channels: dict[int, object] = {}
+        if channel is not None:
+            self._channels[channel.id] = channel
+        for item in channels or ():
+            self._channels[item.id] = item
 
     def get_channel(self, channel_id: int):
-        if self._channel is not None and self._channel.id == channel_id:
-            return self._channel
-        return None
+        return self._channels.get(channel_id)
 
 
 class FakeEventTracker:
@@ -313,7 +368,29 @@ class AnalyticsTrackerMessageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self.database.calls_named("upsert_user"),
-            [((1001, "Alice"), {})],
+            [((1001, "Alice"), {"avatar_url": None})],
+        )
+
+    async def test_process_message_records_user_avatar_url(self) -> None:
+        message = make_message(
+            author=make_author(
+                avatar_url="https://cdn.discordapp.com/avatars/1001/abc"
+            )
+        )
+        await self.tracker.process_message(message)
+        self.assertEqual(
+            self.database.calls_named("upsert_user"),
+            [
+                (
+                    (1001, "Alice"),
+                    {
+                        "avatar_url": (
+                            "https://cdn.discordapp.com/avatars/1001/abc"
+                            "?size=128"
+                        )
+                    },
+                )
+            ],
         )
 
     async def test_process_message_ignores_bot_and_webhook_activity(self) -> None:
@@ -349,6 +426,8 @@ class AnalyticsTrackerMessageTests(unittest.IsolatedAsyncioTestCase):
                 "author_name": "告知Bot",
                 "posted_at": POSTED_AT,
                 "excerpt": "告知タイトル",
+                "kind": "announcement",
+                "language": "ja",
             },
         )
 
@@ -393,6 +472,57 @@ class AnalyticsTrackerMessageTests(unittest.IsolatedAsyncioTestCase):
             make_message(channel_id=999, parent_id=EXCLUDED_CHANNEL_ID)
         )
         self.assertEqual(self.database.calls, [])
+
+    async def test_process_message_ignores_ticket_and_closed_channels(
+        self,
+    ) -> None:
+        await self.tracker.process_message(
+            make_message(channel_id=700, channel_name="ticket-0042")
+        )
+        await self.tracker.process_message(
+            make_message(channel_id=701, channel_name="closed-0004")
+        )
+        await self.tracker.process_message(
+            make_message(
+                channel_id=702,
+                parent_id=700,
+                channel_name="相談スレッド",
+                channel_parent=SimpleNamespace(name="ticket-0042"),
+            )
+        )
+        self.assertEqual(self.database.calls, [])
+
+    async def test_process_message_skips_before_analytics_start(self) -> None:
+        await self.tracker.process_message(
+            make_message(
+                message_id=9101,
+                created_at=datetime(2026, 8, 11, 23, 59, tzinfo=JST),
+            )
+        )
+        await self.tracker.process_message(
+            make_message(
+                message_id=9102,
+                channel_id=ANNOUNCE_CHANNEL_ID,
+                created_at=datetime(2026, 8, 11, 23, 59, tzinfo=JST),
+            )
+        )
+        self.assertEqual(self.database.calls, [])
+
+        await self.tracker.process_message(
+            make_message(
+                message_id=9103,
+                created_at=datetime(2026, 8, 12, 0, 0, tzinfo=JST),
+            )
+        )
+        self.assertEqual(
+            [
+                kwargs["message_id"]
+                for _args, kwargs in self.database.calls_named(
+                    "record_message"
+                )
+            ],
+            [9103],
+        )
 
     async def test_process_message_excluded_announce_channel_records_only_announcement(
         self,
@@ -448,7 +578,7 @@ class AnalyticsTrackerMessageTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         tracker = AnalyticsTracker(
-            make_config(announce_channel_id=None), self.database
+            make_config(announce_channel_ids=()), self.database
         )
         await tracker.process_message(
             make_message(channel_id=ANNOUNCE_CHANNEL_ID)
@@ -456,6 +586,42 @@ class AnalyticsTrackerMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.database.names(), ["record_message", "upsert_user"]
         )
+
+    async def test_process_message_records_event_channel_with_event_kind(
+        self,
+    ) -> None:
+        tracker = AnalyticsTracker(
+            make_config(event_channel_ids=(EVENT_CHANNEL_ID,)), self.database
+        )
+        message = make_message(
+            channel_id=EVENT_CHANNEL_ID,
+            author=make_author(user_id=2002, display_name="イベントBot", bot=True),
+            content="イベント告知タイトル\n詳細",
+        )
+        await tracker.process_message(message)
+        self.assertEqual(self.database.names(), ["record_announcement"])
+        _args, kwargs = self.database.calls_named("record_announcement")[0]
+        self.assertEqual(kwargs["kind"], "event")
+        self.assertEqual(kwargs["language"], "ja")
+        self.assertEqual(kwargs["channel_id"], EVENT_CHANNEL_ID)
+        self.assertEqual(kwargs["excerpt"], "イベント告知タイトル")
+
+    async def test_process_message_records_english_announcement_language(
+        self,
+    ) -> None:
+        tracker = AnalyticsTracker(
+            make_config(english_channel_ids=(ANNOUNCE_CHANNEL_ID,)),
+            self.database,
+        )
+        message = make_message(
+            channel_id=ANNOUNCE_CHANNEL_ID,
+            author=make_author(user_id=2003, display_name="InfoBot", bot=True),
+            content="English announcement",
+        )
+        await tracker.process_message(message)
+        _args, kwargs = self.database.calls_named("record_announcement")[0]
+        self.assertEqual(kwargs["kind"], "announcement")
+        self.assertEqual(kwargs["language"], "en")
 
 
 class AnalyticsTrackerReactionTests(unittest.IsolatedAsyncioTestCase):
@@ -497,6 +663,20 @@ class AnalyticsTrackerReactionTests(unittest.IsolatedAsyncioTestCase):
         await self.tracker.record_reaction_add(payload)
         _args, kwargs = self.database.calls_named("add_reaction")[0]
         self.assertEqual(kwargs["emoji"], "party:12345")
+
+    async def test_record_reaction_add_tracks_event_channel(self) -> None:
+        tracker = AnalyticsTracker(
+            make_config(event_channel_ids=(EVENT_CHANNEL_ID,)), self.database
+        )
+        await tracker.record_reaction_add(
+            make_reaction_payload(
+                channel_id=EVENT_CHANNEL_ID,
+                member=SimpleNamespace(bot=False, display_name="Alice"),
+            )
+        )
+        self.assertEqual(self.database.names(), ["add_reaction"])
+        _args, kwargs = self.database.calls_named("add_reaction")[0]
+        self.assertEqual(kwargs["message_id"], 9001)
 
     async def test_record_reaction_add_ignores_other_channel_guild_and_dm(
         self,
@@ -612,7 +792,7 @@ class AnalyticsTrackerOtherEventTests(unittest.IsolatedAsyncioTestCase):
         await self.tracker.record_member_update(before, changed)
         self.assertEqual(
             self.database.calls_named("update_user_display_name"),
-            [((1001, "Alice2"), {})],
+            [((1001, "Alice2"), {"avatar_url": None})],
         )
 
         self.database.calls.clear()
@@ -625,6 +805,31 @@ class AnalyticsTrackerOtherEventTests(unittest.IsolatedAsyncioTestCase):
             make_member(display_name="Bot2", bot=True),
         )
         self.assertEqual(self.database.calls, [])
+
+    async def test_record_member_update_updates_when_only_avatar_changes(
+        self,
+    ) -> None:
+        before = make_member(
+            avatar_url="https://cdn.discordapp.com/avatars/1001/old"
+        )
+        after = make_member(
+            avatar_url="https://cdn.discordapp.com/avatars/1001/new"
+        )
+        await self.tracker.record_member_update(before, after)
+        self.assertEqual(
+            self.database.calls_named("update_user_display_name"),
+            [
+                (
+                    (1001, "Alice"),
+                    {
+                        "avatar_url": (
+                            "https://cdn.discordapp.com/avatars/1001/new"
+                            "?size=128"
+                        )
+                    },
+                )
+            ],
+        )
 
     async def test_record_member_update_ignores_dm(self) -> None:
         before = make_member()
@@ -743,10 +948,66 @@ class AnalyticsTrackerSyncTests(unittest.IsolatedAsyncioTestCase):
         )[0]
         self.assertEqual(announcement_kwargs["message_id"], 8002)
         self.assertEqual(announcement_kwargs["excerpt"], "新しい告知")
+        self.assertEqual(announcement_kwargs["kind"], "announcement")
+        self.assertEqual(announcement_kwargs["language"], "ja")
         self.assertEqual(
             self.database.calls_named("replace_announcement_reactions"),
             [((8002, [(11, "🎉", "Human")]), {})],
         )
+
+    async def test_sync_recent_announcements_syncs_all_kinds_and_languages(
+        self,
+    ) -> None:
+        tracker = AnalyticsTracker(
+            make_config(
+                event_channel_ids=(EVENT_CHANNEL_ID,),
+                english_channel_ids=(ANNOUNCE_CHANNEL_ID, EVENT_CHANNEL_ID),
+            ),
+            self.database,
+        )
+        ja_event = make_message(
+            message_id=8101,
+            channel_id=EVENT_CHANNEL_ID,
+            created_at=POSTED_AT,
+            author=make_author(user_id=21, display_name="EventBot", bot=True),
+            content="日本語イベント",
+        )
+        en_event = make_message(
+            message_id=8102,
+            channel_id=EVENT_CHANNEL_ID,
+            created_at=POSTED_AT + timedelta(seconds=1),
+            author=make_author(user_id=22, display_name="EventBot", bot=True),
+            content="English event",
+        )
+        en_announce = make_message(
+            message_id=8103,
+            channel_id=ANNOUNCE_CHANNEL_ID,
+            created_at=POSTED_AT + timedelta(seconds=2),
+            author=make_author(user_id=23, display_name="Bot", bot=True),
+            content="English announcement",
+        )
+        ja_channel = FakeHistoryChannel(EVENT_CHANNEL_ID, [ja_event])
+        en_channel = FakeHistoryChannel(ANNOUNCE_CHANNEL_ID, [en_announce])
+        guild = FakeGuild(
+            ACTIVITY_GUILD_ID, channels=[ja_channel, en_channel]
+        )
+
+        await tracker.sync_recent_announcements(guild, POSTED_AT)
+
+        recorded = [
+            kwargs
+            for _args, kwargs in self.database.calls_named(
+                "record_announcement"
+            )
+        ]
+        by_message = {item["message_id"]: item for item in recorded}
+        self.assertEqual(
+            set(by_message), {8101, 8103}
+        )
+        self.assertEqual(by_message[8101]["kind"], "event")
+        self.assertEqual(by_message[8101]["language"], "en")
+        self.assertEqual(by_message[8103]["kind"], "announcement")
+        self.assertEqual(by_message[8103]["language"], "en")
 
     async def test_sync_recent_announcements_skips_missing_channel(self) -> None:
         guild = FakeGuild(ACTIVITY_GUILD_ID, channel=None)

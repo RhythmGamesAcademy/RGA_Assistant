@@ -1,14 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  averageIntervalDays,
   bestPostingSlot,
-  buildHeatmap,
+  buildActivityHeatmap,
   formatNumber,
   jstDateTime,
   jstDateString,
+  parseLanguage,
   parsePeriod,
   resolveRange,
+  weekdayIndex,
 } from "./analytics";
 import type { DateRange, HeatmapCell, PeriodKey } from "./analytics";
 
@@ -118,11 +119,21 @@ describe("resolveRange", () => {
     });
   });
 
-  it("all は startDate を null にする", () => {
+  it("all は 2026-08-12 を開始日にする", () => {
     expect(resolveRange("all", now)).toEqual<DateRange>({
       key: "all",
-      startDate: null,
+      startDate: "2026-08-12",
       endDate: "2026-12-26",
+    });
+  });
+
+  it("固定期間は開始日が 2026-08-12 より前にならない", () => {
+    expect(
+      resolveRange("90", new Date("2026-09-01T03:00:00Z")),
+    ).toEqual<DateRange>({
+      key: "90",
+      startDate: "2026-08-12",
+      endDate: "2026-09-01",
     });
   });
 
@@ -137,27 +148,32 @@ describe("resolveRange", () => {
 
   it("月をまたぐ開始日を正しく計算する", () => {
     expect(
-      resolveRange("7", new Date("2026-03-01T03:00:00Z")).startDate,
-    ).toBe("2026-02-23");
+      resolveRange("7", new Date("2026-10-01T03:00:00Z")).startDate,
+    ).toBe("2026-09-25");
   });
 });
 
-describe("averageIntervalDays", () => {
-  it("30 ÷ 発言日数を小数第1位に丸める", () => {
-    expect(averageIntervalDays(28)).toBe(1.1);
-    expect(averageIntervalDays(7)).toBe(4.3);
-    expect(averageIntervalDays(10)).toBe(3);
-  });
-
-  it("発言日数が 0 以下なら null", () => {
-    expect(averageIntervalDays(0)).toBeNull();
-    expect(averageIntervalDays(-1)).toBeNull();
+describe("parseLanguage", () => {
+  it("en のみ英語として扱い、それ以外は日本語", () => {
+    expect(parseLanguage("ja")).toBe("ja");
+    expect(parseLanguage("en")).toBe("en");
+    expect(parseLanguage("EN")).toBe("ja");
+    expect(parseLanguage("")).toBe("ja");
+    expect(parseLanguage(undefined)).toBe("ja");
   });
 });
 
-describe("buildHeatmap", () => {
-  it("7行×8列で、告知のない区画は average: null, count: 0", () => {
-    const heatmap = buildHeatmap([]);
+describe("weekdayIndex", () => {
+  it("JST 日付を月曜0〜日曜6に変換する", () => {
+    expect(weekdayIndex("2026-12-28")).toBe(0);
+    expect(weekdayIndex("2026-12-27")).toBe(6);
+    expect(weekdayIndex("2026-12-26")).toBe(5);
+  });
+});
+
+describe("buildActivityHeatmap", () => {
+  it("7行×8列で、該当曜日がない区画は average: null, count: 0", () => {
+    const heatmap = buildActivityHeatmap([], []);
     expect(heatmap).toHaveLength(7);
     for (const [weekday, row] of heatmap.entries()) {
       expect(row).toHaveLength(8);
@@ -167,22 +183,15 @@ describe("buildHeatmap", () => {
     }
   });
 
-  it("JST の曜日と3時間区切りにリアクション平均を集計する", () => {
-    const heatmap = buildHeatmap([
-      // 月曜 01:30 JST
-      { postedAt: "2026-12-27T16:30:00Z", reactionCount: 2 },
-      // 月曜 02:00 JST
-      { postedAt: "2026-12-27T17:00:00Z", reactionCount: 4 },
-      // 月曜 03:00 JST（区画 1）
-      { postedAt: "2026-12-27T18:00:00Z", reactionCount: 1 },
-      // 火曜 01:00 JST（UTC では月曜）
-      { postedAt: "2026-12-28T16:00:00Z", reactionCount: 4 },
-      // 火曜 21:30 JST
-      { postedAt: "2026-12-29T12:30:00Z", reactionCount: 5 },
-      // 火曜 23:00 JST
-      { postedAt: "2026-12-29T14:00:00Z", reactionCount: 7 },
-    ]);
-
+  it("曜日×3時間区切りのメッセージ数を曜日の出現日数で割って平均する", () => {
+    const heatmap = buildActivityHeatmap(
+      [
+        { weekday: 0, bucket: 0, count: 6 },
+        { weekday: 0, bucket: 1, count: 3 },
+        { weekday: 1, bucket: 2, count: 4 },
+      ],
+      ["2026-12-21", "2026-12-28", "2026-12-22"],
+    );
     expect(heatmap[0][0]).toEqual({
       weekday: 0,
       bucket: 0,
@@ -192,34 +201,35 @@ describe("buildHeatmap", () => {
     expect(heatmap[0][1]).toEqual({
       weekday: 0,
       bucket: 1,
-      average: 1,
-      count: 1,
+      average: 1.5,
+      count: 2,
     });
-    expect(heatmap[1][0]).toEqual({
+    expect(heatmap[1][2]).toEqual({
       weekday: 1,
-      bucket: 0,
+      bucket: 2,
       average: 4,
       count: 1,
     });
-    expect(heatmap[1][7]).toEqual({
-      weekday: 1,
-      bucket: 7,
-      average: 6,
-      count: 2,
+    expect(heatmap[2][0]).toEqual({
+      weekday: 2,
+      bucket: 0,
+      average: null,
+      count: 0,
     });
-
-    const populated = heatmap.flat().filter((cell) => cell.count > 0);
-    expect(populated).toHaveLength(4);
-    expect(
-      heatmap
-        .flat()
-        .filter((cell) => cell.count === 0)
-        .every((cell) => cell.average === null),
-    ).toBe(true);
   });
 
-  it("各行の配列を共有しない", () => {
-    const heatmap = buildHeatmap([]);
+  it("範囲外の weekday / bucket は無視し、行配列を共有しない", () => {
+    const heatmap = buildActivityHeatmap(
+      [
+        { weekday: -1, bucket: 0, count: 100 },
+        { weekday: 7, bucket: 0, count: 100 },
+        { weekday: 0, bucket: 8, count: 100 },
+        { weekday: 0, bucket: 0, count: 2 },
+      ],
+      ["2026-12-21"],
+    );
+    expect(heatmap[0][0].average).toBe(2);
+    expect(heatmap[6][7].average).toBeNull();
     expect(heatmap[0]).not.toBe(heatmap[1]);
     expect(heatmap[0][0]).not.toBe(heatmap[1][0]);
   });
@@ -227,19 +237,20 @@ describe("buildHeatmap", () => {
 
 describe("bestPostingSlot", () => {
   it("count > 0 の区画のうち平均が最大のセルを返す", () => {
-    const heatmap = buildHeatmap([
-      { postedAt: "2026-12-27T16:30:00Z", reactionCount: 2 },
-      { postedAt: "2026-12-27T17:00:00Z", reactionCount: 4 },
-      { postedAt: "2026-12-29T12:30:00Z", reactionCount: 5 },
-      { postedAt: "2026-12-29T14:00:00Z", reactionCount: 7 },
-    ]);
+    const heatmap = buildActivityHeatmap(
+      [
+        { weekday: 0, bucket: 0, count: 3 },
+        { weekday: 1, bucket: 7, count: 12 },
+      ],
+      ["2026-12-21", "2026-12-28", "2026-12-22"],
+    );
     const best = bestPostingSlot(heatmap);
     expect(best).toBe(heatmap[1][7]);
     expect(best).toMatchObject({
       weekday: 1,
       bucket: 7,
-      average: 6,
-      count: 2,
+      average: 12,
+      count: 1,
     });
   });
 
@@ -259,7 +270,7 @@ describe("bestPostingSlot", () => {
   });
 
   it("全区画が空なら null", () => {
-    expect(bestPostingSlot(buildHeatmap([]))).toBeNull();
+    expect(bestPostingSlot(buildActivityHeatmap([], []))).toBeNull();
   });
 });
 

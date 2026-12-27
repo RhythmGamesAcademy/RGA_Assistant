@@ -319,13 +319,13 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 
 #### 目的
 
-サーバー内のメッセージ活動量と、告知チャンネルに投稿された告知へのリアクション傾向を可視化し、運営が活性度合い・常連・告知の反応を確認できるようにする。Discord内では `/activity` コマンド、ブラウザからは `web/` の運営向けダッシュボードで閲覧する。分析用データは Bot 本体の PostgreSQL とは分離した別データベース（Neon 等）に保存する。
+サーバー内のメッセージ活動量と、告知チャンネルに投稿された告知へのリアクション傾向を可視化し、運営が活性度合い・発言数ランキング・告知の反応を確認できるようにする。Discord内では `/activity` コマンド、ブラウザからは `web/` の運営向けダッシュボードで閲覧する。分析用データは Bot 本体の PostgreSQL とは分離した別データベース（Neon 等）に保存する。
 
 #### 構成
 
 | ファイル | 役割 |
 |---|---|
-| `analytics.py` | `AnalyticsTracker`（メッセージ・リアクション・削除・表示名変更の記録、起動時の直近30日告知同期）、`ActivityCommands`（`/activity` グループ）、埋め込み生成、JST日付処理・抜粋生成・常連判定補助などの純粋関数 |
+| `analytics.py` | `AnalyticsTracker`（メッセージ・リアクション・削除・表示名変更の記録、起動時の直近30日告知同期）、`ActivityCommands`（`/activity` グループ）、埋め込み生成、JST日付処理・抜粋生成・告知種別/言語判定などの純粋関数 |
 | `analytics_database.py` | `AnalyticsDatabase`（分析用DBのスキーマ作成と読み書き。独立した `AsyncConnectionPool` を使用し、Bot本体のDBとは別接続） |
 | `tools/backfill_activity.py` | 過去履歴取り込みCLI（`python -m tools.backfill_activity`） |
 | `main.py` | 分析機能有効時に別接続プールを開き `AnalyticsTracker` を生成し `/activity` を登録。`on_message`・`on_raw_reaction_add/remove`・`on_raw_message_delete`・`on_member_update` から記録。`on_ready` で直近30日分の告知を同期 |
@@ -340,25 +340,29 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 | テーブル | 主キー | 列 | 内容 |
 |---|---|---|---|
 | `messages` | `message_id` | `guild_id`, `channel_id`, `user_id`, `posted_at` | メッセージ本文は保存せず、メタデータのみ。`posted_at`・`(user_id, posted_at)`・`(channel_id, posted_at)` にインデックス。 |
-| `users` | `user_id` | `display_name`, `updated_at` | 表示名のキャッシュ。メンバー更新イベントで更新。 |
-| `announcements` | `message_id` | `channel_id`, `author_id`, `author_name`, `posted_at`, `excerpt`, `deleted_at` | 告知チャンネル本体の投稿。`excerpt` は最初の非空行の空白を詰めた先頭120文字（超過時は末尾を `…` に置換）。削除時は `deleted_at` を立て、一覧・集計から除外。 |
+| `users` | `user_id` | `display_name`, `avatar_url`, `updated_at` | 表示名・アバターURL（128px の Discord CDN URL）のキャッシュ。メンバー更新イベントで更新。 |
+| `announcements` | `message_id` | `channel_id`, `author_id`, `author_name`, `posted_at`, `excerpt`, `deleted_at`, `kind`, `language` | 告知チャンネル・イベント告知チャンネル本体の投稿。`excerpt` は最初の非空行の空白を詰めた先頭120文字（超過時は末尾を `…` に置換）。`kind` は `announcement`（通常告知、既定）または `event`（イベント告知）。`language` は `ja`（既定）または `en`（`RGA_ENGLISH_CHANNEL_IDS` のチャンネル）。削除時は `deleted_at` を立て、一覧・集計から除外。 |
 | `announcement_reactions` | `(message_id, user_id, emoji)` | `message_id` は `announcements.message_id` への外部キー（`ON DELETE CASCADE`） | 人間のリアクション。カスタム絵文字は `名前:ID`、Unicode絵文字はその文字列をキーにする。 |
 
 保存範囲のルール:
 
 - メッセージ本文は保存しない（`messages` はIDと日時のみ、`announcements` は抜粋のみ）。
 - 活動量に計上するのは、対象ギルドの通常メッセージ（`default` / `reply` / `thread_starter_message`）のうち Bot・Webhook 以外の人間による投稿。Bot・Webhook の投稿は活動量に含めない。
-- 告知は `RGA_ANNOUNCE_CHANNEL_ID` のチャンネル**本体**への投稿が対象。Bot・Webhook の投稿も告知としては記録する。アナウンスチャンネル配下のスレッドは告知ではなく活動量として扱う。
+- 告知は `RGA_ANNOUNCE_CHANNEL_IDS`（通常告知）と `RGA_EVENT_CHANNEL_IDS`（イベント告知）のチャンネル**本体**への投稿が対象。Bot・Webhook の投稿も告知としては記録する。両チャンネル配下のスレッドは告知ではなく活動量として扱う。通常告知は `kind='announcement'`、イベント告知は `kind='event'` として記録し、通常の告知集計（概要・日別・`/activity`）は `announcement` のみを対象とする。`RGA_ENGLISH_CHANNEL_IDS` に含まれる告知チャンネルは `language='en'`、それ以外は `'ja'` として記録する。
+- **1時間以内の連続投稿の合算**: 同一チャンネル内で直前の投稿から60分以内の告知投稿は1件にまとめる。代表（最初の投稿）の日時・投稿者・抜粋・リンクを使い、リアクション数・ユニーク人数（グループ内distinct）・絵文字内訳を合算する。一覧の件数・並び替えもグループ単位。イベント告知にも適用。
+- 集計開始は **2026-08-12 00:00 JST**。これより前の投稿は活動量・告知の記録・集計に含めず、バックフィルでもスキップする。期間集計（Discord・Web）も下限を 2026-08-12 に丸める。
 - リアクションは告知チャンネル本体の告知に対する Bot 以外のユーザーのものだけを記録する。
-- `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` のチャンネルとその配下のスレッドは、**活動量**（`messages` の記録）から除外する。除外は活動量のみに適用し、告知チャンネル本体の告知記録・リアクション・削除検知・起動時同期は除外指定でも継続する。
+- Bot・Webhook の投稿は**活動量**（`messages`・ランキング・発言者数・アバター）から除外する。告知チャンネル本体の告知記録には含めるが、リアクションは人間のみ集計する。
+- `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` のチャンネルとその配下のスレッドは、**活動量**（`messages` の記録）から除外する。運営内・Lecturer's Room・講師審査/講義審査・研究棟・主事専用チャンネルなど特定の人しか閲覧できないチャンネルは既定で除外する。`RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES`（既定 `ticket-,closed-`）に一致するチャンネル名・親チャンネル名も除外する。除外は活動量のみに適用し、告知チャンネル本体の告知記録・リアクション・削除検知・起動時同期は除外指定でも継続する。
 
 #### 集計定義
 
-- 期間の日付境界はすべて JST。`posted_at >= 開始日 00:00 JST` かつ `posted_at < 翌日 00:00 JST` で絞り込む。
-- **常連**: 直近30日（JSTの今日を含む30日間、`today - 29日`〜`today`）に10日以上発言したユーザー。発言日数は JST の日付で distinct に数える。
-- **平均間隔の目安**: `30 ÷ 発言日数` を小数第1位に四捨五入（`average_interval_days` / Web の `averageIntervalDays`）。発言日数0以下は `null`（表示は `-`）。
+- 期間の日付境界はすべて JST。`posted_at >= 開始日 00:00 JST` かつ `posted_at < 翌日 00:00 JST` で絞り込む。下限は常に 2026-08-12 00:00 JST 以上とする。
+- **常連**は廃止し、期間内の発言数ランキングに置き換える（`fetch_message_ranking` / `/activity ranking` / Web `/ranking`）。同数はユーザーID順。Web のランキングは `users.avatar_url` の Discord アバター画像を表示し、未登録・読み込み失敗時は表示名の頭文字を表示する。
+- **活動量ヒートマップ**（Web 概要）: 曜日（月〜日）×3時間帯（JST）ごとの1日あたり平均メッセージ数（選択期間にその曜日が出現した日数で割る）。告知のリアクション数は使わない。
+- **1日平均メッセージ数**（Web 概要）: 期間の合計メッセージ数 ÷ 期間日数（`all` は 2026-08-12〜今日）。
 - 最多日は対象期間内でメッセージ数最大の日（同数は古い日）。
-- 告知のリアクション集計は `reaction_count`（リアクション行数）と `unique_reactors`（ユニークユーザー数）、絵文字別内訳。
+- 告知のリアクション集計は `unique_reactors`（グループ内の異なるユーザー数。同一ユーザーが複数絵文字を押しても1人）を主指標「リアクションした人数」として表示・並び替え（`reactions` は `unique_reactors DESC, reaction_count DESC`）に使う。`reaction_count` は延べリアクション行数（`COUNT(r.user_id)`）として補助表示し、絵文字別内訳も合算する。Discord 表示は「リアクションした人数: N人（延べM件） 内訳」。
 
 #### コマンド（`/activity`）
 
@@ -366,22 +370,22 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 
 | コマンド | 内容 | 引数 |
 |---|---|---|
-| `/activity summary` | 期間内のメッセージ数・発言者数・常連数（直近30日）・最多日を表示。 | `days`（1〜365、既定30） |
-| `/activity day` | 指定日（JST）のメッセージ数・発言者数と、その日の告知一覧を表示。`RGA_ANNOUNCE_CHANNEL_ID` 未設定時は告知なしとして表示。 | `date`（`YYYY-MM-DD`、必須） |
-| `/activity regulars` | 常連一覧（発言日数・発言数・平均間隔の目安）を表示。 | `limit`（1〜25、既定10） |
-| `/activity announcements` | 告知一覧（投稿日時・投稿者・抜粋・リアクション数/ユニーク人数/絵文字内訳・リンク）を新しい順に表示。`RGA_ANNOUNCE_CHANNEL_ID` 未設定時はエラー。 | `limit`（1〜25、既定10） |
+| `/activity summary` | 期間内のメッセージ数・発言者数・最多日を表示。 | `days`（1〜365、既定30） |
+| `/activity day` | 指定日（JST）のメッセージ数・発言者数と、その日の告知一覧（通常告知のみ）を表示。`RGA_ANNOUNCE_CHANNEL_IDS` 未設定時は告知なしとして表示。 | `date`（`YYYY-MM-DD`、必須） |
+| `/activity ranking` | 期間内の発言数ランキング（発言数順）を表示。 | `days`（1〜365、既定30）、`limit`（1〜25、既定10） |
+| `/activity announcements` | 告知一覧（投稿日時・投稿者・抜粋・リアクションした人数/延べ件数/絵文字内訳・リンク、通常告知のみ、1時間以内の連続投稿は合算）を新しい順に表示。`RGA_ANNOUNCE_CHANNEL_IDS` 未設定時はエラー。 | `limit`（1〜25、既定10） |
 
 #### Web ダッシュボード（`web/`）
 
-- 構成: `web/src/app.ts`（Honoルーター）、`web/src/auth.ts`（OAuth URL・署名付きトークン・ロール判定）、`web/src/discord.ts`（Discord OAuth2/APIクライアント）、`web/src/config.ts`（環境変数の検証）、`web/src/db.ts`（Neon経由のSELECTと集計）、`web/src/analytics.ts`（期間・JST変換・ヒートマップ・平均間隔）、`web/src/views/*.ts`（HTMLビュー）、`web/api/index.ts`（Vercel Functions エントリ）、`web/api/dev.ts`（ローカル開発サーバー、`PORT` 既定3000）。
-- ルート: `/healthz`（認証不要、`ok`）、`/auth/login`、`/auth/callback`、`POST /auth/logout`、`/`（概要）、`/announcements`（最大100件、`sort=newest|reactions`）、`/regulars`、`/daily`。期間は `days=7|30|90|all`（既定30、`all` は全期間）。認証必須ページは未ログインで `/auth/login` へリダイレクトし、`Cache-Control: no-store` を返す。
+- 構成: `web/src/app.ts`（Honoルーター）、`web/src/auth.ts`（OAuth URL・署名付きトークン・ロール判定）、`web/src/discord.ts`（Discord OAuth2/APIクライアント）、`web/src/config.ts`（環境変数の検証）、`web/src/db.ts`（Neon経由のSELECTと集計・1時間グループ化・ランキング）、`web/src/analytics.ts`（期間・JST変換・活動量ヒートマップ）、`web/src/views/*.ts`（HTMLビュー）、`web/api/index.ts`（Vercel Functions エントリ）、`web/api/dev.ts`（ローカル開発サーバー、`PORT` 既定3000）。
+- ルート: `/healthz`（認証不要、`ok`）、`/auth/login`、`/auth/callback`、`POST /auth/logout`、`/`（概要: 活動量KPI・日別活動量・活動量ヒートマップ・発言数ランキング上位10人・最新告知）、`/announcements`（最大100件、`sort=newest|reactions`、`lang=ja|en` 既定ja、通常告知のみ）、`/events`（最大100件、`sort=newest|reactions`、`lang=ja|en`、イベント告知のみを別枠集計）、`/ranking`（期間別発言数ランキング）、`/daily`。期間は `days=7|30|90|all`（既定30、`all` は 2026-08-12 からの全期間。固定期間も 2026-08-12 を下限に丸める）。認証必須ページは未ログインで `/auth/login` へリダイレクトし、`Cache-Control: no-store` を返す。旧 `/regulars` は廃止。
 - 認証: Discord OAuth2（スコープ `identify guilds.members.read`）。リダイレクトURIは `APP_ORIGIN/auth/callback`。コールバックで `DISCORD_GUILD_ID` のメンバーロールを取得し、`DISCORD_ALLOWED_ROLE_IDS` のいずれかを持つ場合のみセッションを発行（該当なしは403）。`state` は10分、セッションは7日有効の HMAC-SHA256 署名付き HttpOnly Cookie（SameSite=Lax、`APP_ORIGIN` が `https://` で始まる場合は `Secure`）。署名対象に用途（OAuth state / session）を含めてトークンを分離し、セッションのユーザーIDは Discord の数値ID（17〜20桁）のみ受理する。コールバックの成功・失敗時は state Cookie を削除する。
 - 設定検証: `RGA_ANALYTICS_DATABASE_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_ROLE_IDS`, `SESSION_SECRET`, `APP_ORIGIN` の7つがすべて必須。不足時は変数名のみを列挙したエラーで起動失敗する。`DISCORD_ALLOWED_ROLE_IDS` は1つ以上のIDが必要。`SESSION_SECRET` は32文字以上、`APP_ORIGIN` は末尾スラッシュなしの `http(s)` オリジンが必要。値やシークレットはログ・エラーに出力しない。
 - デプロイ: Vercel の Root Directory を `web/` に設定。`web/vercel.json` で全パスを `/api/index` へ rewrite し、`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer`・CSP を付与する。Discord Developer Portal の Redirects に `https://<本番ドメイン>/auth/callback` を追加する。DB接続は可能な限り読み取り専用ロールを使用する。
 
 #### バックフィル（`tools/backfill_activity.py`）
 
-`python -m tools.backfill_activity` で過去履歴を取り込む。`RGA_ANALYTICS_DATABASE_URL` と `RGA_ACTIVITY_GUILD_ID` が未設定なら終了コード1。対象ギルドの閲覧可能なテキストチャンネルとフォーラムのスレッド（アクティブ・アーカイブ済み）を古い順に走査し、活動量の除外チャンネル・スレッドは活動量としてスキップ、`Forbidden`/`HTTPException` のチャンネルはログを残して継続する。除外指定された告知チャンネル本体の告知は取り込む。`messages` / `announcements` は `ON CONFLICT DO NOTHING`、告知チャンネル本体は投稿ごとにリアクションを置き換えるため冪等。バックフィルは `AnalyticsTracker` の strict モード（`raise_on_error=True`）で書き込み失敗を検出し、失敗が1件でもあれば失敗サマリーを表示して終了コード1で終了する（接続・初期化失敗も例外クラス名のみログして終了コード1）。メッセージ本文・ユーザー名はログに出さない。
+`python -m tools.backfill_activity` で過去履歴を取り込む（2026-08-12 00:00 JST より前のメッセージはスキップ）。`RGA_ANALYTICS_DATABASE_URL` と `RGA_ACTIVITY_GUILD_ID` が未設定なら終了コード1。対象ギルドの閲覧可能なテキストチャンネルとフォーラムのスレッド（アクティブ・アーカイブ済み）を古い順に走査し、活動量の除外チャンネル・スレッドは活動量としてスキップ、`Forbidden`/`HTTPException` のチャンネルはログを残して継続する。除外指定された告知・イベント告知チャンネル本体の告知は取り込む。`messages` / `announcements` は `ON CONFLICT DO NOTHING`、告知・イベント告知チャンネル本体は投稿ごとにリアクションを置き換えるため冪等。バックフィルは `AnalyticsTracker` の strict モード（`raise_on_error=True`）で書き込み失敗を検出し、失敗が1件でもあれば失敗サマリーを表示して終了コード1で終了する（接続・初期化失敗も例外クラス名のみログして終了コード1）。メッセージ本文・ユーザー名はログに出さない。
 
 #### 設定
 
@@ -389,9 +393,12 @@ Ticket ToolのチケットIDは現行の検知方式では取得できないた�
 |---|---|---|---|---|
 | `RGA_ANALYTICS_DATABASE_URL` | `.env` | 空 | 機能利用時 | 分析用PostgreSQL（Bot本体とは別DB）の接続文字列。設定時は `RGA_ACTIVITY_GUILD_ID` 必須 |
 | `RGA_ACTIVITY_GUILD_ID` | `.setting` | 空 | 機能利用時 | 分析対象ギルドID（単一） |
-| `RGA_ANNOUNCE_CHANNEL_ID` | `.setting` | 空 | いいえ | 告知チャンネルID。未設定は告知を記録せず `/activity announcements` はエラー |
+| `RGA_ANNOUNCE_CHANNEL_IDS` | `.setting` | 空 | いいえ | 告知チャンネルID（カンマ区切り、複数可）。未設定は告知を記録せず `/activity announcements` はエラー。旧 `RGA_ANNOUNCE_CHANNEL_ID` も読み込み |
+| `RGA_EVENT_CHANNEL_IDS` | `.setting` | 空 | いいえ | イベント告知チャンネルID（カンマ区切り、複数可）。`kind='event'` として記録し Web `/events` で別枠表示。`RGA_ANNOUNCE_CHANNEL_IDS` との重複は設定エラー |
+| `RGA_ENGLISH_CHANNEL_IDS` | `.setting` | 空 | いいえ | 英語の告知・イベント告知チャンネルID（カンマ区切り、複数可）。該当チャンネルを `language='en'`、それ以外を `'ja'` として記録。Web 告知/イベントページの言語タブに使用 |
 | `RGA_ACTIVITY_ROLE_IDS` | `.setting` | 空 | いいえ | `/activity` 実行許可ロールID（カンマ区切り）。空は管理者のみ |
-| `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` | `.setting` | 空 | いいえ | 活動量の対象外チャンネルID（カンマ区切り）。告知チャンネル本体の告知記録には適用しない |
+| `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` | `.setting` | 空 | いいえ | 活動量の対象外チャンネルID（カンマ区切り）。運営内・Lecturer's Room・講師審査/講義審査・研究棟・主事専用チャンネルなどの既定除外に追加して適用。告知チャンネル本体の告知記録には適用しない |
+| `RGA_ACTIVITY_EXCLUDED_CHANNEL_PREFIXES` | `.setting` | `ticket-,closed-` | いいえ | 活動量の対象外にするチャンネル名の接頭辞（カンマ区切り）。親チャンネル名にも適用。空で無効 |
 
 Web ダッシュボード（Vercel 環境変数）: `RGA_ANALYTICS_DATABASE_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_ROLE_IDS`, `SESSION_SECRET`, `APP_ORIGIN`（すべて必須）。
 
@@ -412,9 +419,9 @@ Web ダッシュボード（Vercel 環境変数）: `RGA_ANALYTICS_DATABASE_URL`
 | `/rga help` | コマンドの説明 | 全利用者 |
 | `/rga failures` | 失敗した送信の一覧 | 管理者・運営 |
 | `/rga retry` | 失敗した送信の再試行 | 管理者・運営 |
-| `/activity summary` | 期間内の活動サマリー（常連数・最多日を含む） | `RGA_ACTIVITY_ROLE_IDS` または管理者 |
+| `/activity summary` | 期間内の活動サマリー（最多日を含む） | `RGA_ACTIVITY_ROLE_IDS` または管理者 |
 | `/activity day` | 指定日（JST）の活動と告知一覧 | 同上 |
-| `/activity regulars` | 常連一覧 | 同上 |
+| `/activity ranking` | 期間内の発言数ランキング | 同上 |
 | `/activity announcements` | 告知とリアクションの一覧 | 同上 |
 
 チケットの作成・クローズなどはTicket Toolの機能を利用する。RGA Assistantはチケット管理用のコマンドを独自実装しない。運営向けの確認・再処理は `/rga failures`（一覧）と `/rga retry`（再試行）で行い、Discord外からはCLI（`python -m tools.retry`）でも実行できる。実行権限は管理者または `RGA_LECTURE_ROLE_IDS` のロール保持者とする。
@@ -597,8 +604,9 @@ READMEには以下を記載する。
 ### Phase 7：活動分析・告知反応分析（実装済み）
 
 - 分析用の別PostgreSQL（Neon等）にメッセージメタデータ・ユーザー表示名・告知抜粋・人間のリアクションを保存（本文は保存しない）
-- `/activity` コマンド（`summary` / `day` / `regulars` / `announcements`）でサマリー・日別活動・常連・告知反応を表示
-- 常連は直近30日（JST）で10日以上発言したユーザー、平均間隔は `30 ÷ 発言日数`（小数第1位）
+- `/activity` コマンド（`summary` / `day` / `ranking` / `announcements`）でサマリー・日別活動・発言数ランキング・告知反応を表示
+- 告知は種別（通常/イベント）・言語（ja/en）別に管理し、同一チャンネル内で1時間以内の連続投稿はリアクションを合算
+- Web 概要は活動量中心（メッセージ数・発言者数・1日平均・活発な時間帯・活動量ヒートマップ・発言数ランキング・最新告知）
 - 告知はアナウンスチャンネル本体のみ（スレッド除外、Bot・Webhook投稿も告知には含め、リアクションは人間のみ）
 - 過去履歴の冪等バックフィルCLI（`python -m tools.backfill_activity`）
 - `web/` に運営向けWebダッシュボード（Hono + Vercel Functions + Neon、Discord OAuth2 とロール制限）

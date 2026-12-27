@@ -64,7 +64,9 @@ def make_config(**overrides) -> Config:
         meeting_log_window=timedelta(hours=72),
         analytics_database_url=None,
         activity_guild_id=None,
-        announce_channel_id=None,
+        announce_channel_ids=(),
+        event_channel_ids=(),
+        english_channel_ids=(),
         activity_role_ids=(),
         activity_excluded_channel_ids=(),
     )
