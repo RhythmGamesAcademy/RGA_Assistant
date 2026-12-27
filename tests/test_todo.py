@@ -188,6 +188,26 @@ class DeadlineReminderTests(unittest.TestCase):
         self.assertIn("期限前日", text)
         self.assertIn("2026/10/29 18:00", text)
         self.assertIn("https://discord.com/channels/20/10", text)
+        self.assertIn("担当者: なし", text)
+
+    def test_remind_embed_shows_assignee_names(self) -> None:
+        payload = self._payload(assigneeIds=["u1", "u2"])
+        payload["users"] = [
+            {"id": "u1", "name": "運営A"},
+            {"id": "u2", "name": "運営B"},
+        ]
+        items = collect_deadline_reminders(payload, self.NOW)
+        self.assertEqual(items[0]["assignees"], ["運営A", "運営B"])
+        embed = build_todo_remind_embed(items)
+        self.assertIn("担当者: 運営A, 運営B", embed.fields[0].value)
+
+    def test_remind_embed_shows_unknown_and_deduplicates_assignees(self) -> None:
+        payload = self._payload(assigneeIds=["ghost", "u1", "ghost"])
+        payload["users"] = {"u1": {"name": "運営A"}}
+        items = collect_deadline_reminders(payload, self.NOW)
+        self.assertEqual(items[0]["assignees"], ["不明なメンバー", "運営A"])
+        embed = build_todo_remind_embed(items)
+        self.assertIn("担当者: 不明なメンバー, 運営A", embed.fields[0].value)
 
     def test_remind_embed_is_empty_without_items(self) -> None:
         self.assertEqual(len(build_todo_remind_embed([]).fields), 0)
@@ -548,6 +568,126 @@ class TestTodoWebhookHandler(unittest.IsolatedAsyncioTestCase):
         request.headers = {"X-Todo-Signature-256": self._sign("secret", body)}
         resp = await scheduler._handle_todo_webhook(request)
         self.assertEqual(resp.status, 200)
+        scheduler._send_remind.assert_not_awaited()
+
+    async def test_processes_flat_todo_created_payload(self) -> None:
+        scheduler, _, database = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "occurredAt": "2026-12-20T00:00:00.000Z",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "New flat todo",
+                    "description": "from Todo webhook",
+                    "status": "todo",
+                    "priority": "medium",
+                    "due": None,
+                    "tags": [],
+                    "assigneeIds": [],
+                    "approvalStatus": None,
+                    "createdBy": "user-1",
+                },
+                "actorUserId": "user-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_awaited_once_with(["t1"])
+        scheduler._send_remind.assert_awaited_once()
+        embed = scheduler._send_remind.await_args.args[0]
+        self.assertEqual(embed.fields[0].name, "New flat todo")
+        self.assertEqual(embed.fields[0].value, "from Todo webhook")
+
+    async def test_skips_flat_bot_created_todo(self) -> None:
+        scheduler, _, database = self._make_scheduler(
+            secret=None, assistant_user_id="bot-1"
+        )
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "New", "createdBy": "bot-1"},
+                "actorUserId": "bot-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_awaited_once_with(["t1"])
+        scheduler._send_remind.assert_not_awaited()
+
+    async def test_processes_flat_todo_updated_payload(self) -> None:
+        scheduler, _, database = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "occurredAt": "2026-12-21T00:00:00.000Z",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "After title",
+                    "description": "updated",
+                    "status": "doing",
+                    "priority": "high",
+                    "deadline": "2026-12-22T14:59:59.000Z",
+                },
+                "changes": [
+                    {"field": "title", "before": "Before", "after": "After title"},
+                    {"field": "status", "before": "todo", "after": "doing"},
+                    {"field": "priority", "before": "low", "after": "high"},
+                    {
+                        "field": "deadline",
+                        "before": None,
+                        "after": "2026-12-22T14:59:59.000Z",
+                    },
+                ],
+                "actorUserId": "user-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_not_awaited()
+        scheduler._send_remind.assert_awaited_once()
+        embed = scheduler._send_remind.await_args.args[0]
+        self.assertEqual(embed.title, "トドTODO 更新")
+        self.assertEqual(embed.fields[0].name, "After title")
+        value = embed.fields[0].value
+        self.assertIn("タイトル: Before → After title", value)
+        self.assertIn("状態: 未着手 → 進行中", value)
+        self.assertIn("優先度: 低 → 高", value)
+        self.assertIn("期限: なし → 2026/12/22 23:59", value)
+
+    async def test_skips_bot_updated_todo(self) -> None:
+        scheduler, _, database = self._make_scheduler(
+            secret=None, assistant_user_id="bot-1"
+        )
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "After"},
+                "changes": [
+                    {"field": "title", "before": "Before", "after": "After"}
+                ],
+                "actorUserId": "bot-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_not_awaited()
         scheduler._send_remind.assert_not_awaited()
 
 

@@ -41,6 +41,9 @@ logger = logging.getLogger("rga_assistant")
 # Bot がリストに参加するときのメンバー名 (操作者帰属の明示に使う)。
 ASSISTANT_NAME = "RGA Assistant"
 
+# リストに居ない担当者ID (削除済みメンバーなど) の表示名。
+ASSIGNEE_UNKNOWN_NAME = "不明なメンバー"
+
 # API の入力上限 (仕様: title 120字 / description・メモ 2000字)。
 TODO_MAX_TITLE_LENGTH = 120
 TODO_MAX_DESCRIPTION_LENGTH = 2000
@@ -128,6 +131,42 @@ def find_decide_channel(
     return dict(decide_channels).get(ticket_category_id)
 
 
+def resolve_assignee_names(payload: Any, assignee_ids: Any) -> list[str]:
+    """Map ``assigneeIds`` to display names using the payload's ``users``.
+
+    ``users`` is accepted as either a list of ``{id, name}`` dicts (the TodoTodo
+    list response) or an id-keyed mapping. Unknown IDs are shown as
+    ``ASSIGNEE_UNKNOWN_NAME``, matching the TodoTodo UI.
+    """
+    users = (payload or {}).get("users")
+    name_by_id: dict[str, str] = {}
+    if isinstance(users, list):
+        for user in users:
+            if (
+                isinstance(user, dict)
+                and user.get("id")
+                and user.get("name")
+            ):
+                name_by_id[str(user["id"])] = str(user["name"])
+    elif isinstance(users, dict):
+        for user_id, user in users.items():
+            if isinstance(user, dict) and user.get("name"):
+                name_by_id[str(user.get("id") or user_id)] = str(user["name"])
+            elif isinstance(user, str) and user:
+                name_by_id[str(user_id)] = user
+    if not isinstance(assignee_ids, list):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw_id in assignee_ids:
+        assignee_id = str(raw_id or "").strip()
+        if not assignee_id or assignee_id in seen:
+            continue
+        seen.add(assignee_id)
+        names.append(name_by_id.get(assignee_id, ASSIGNEE_UNKNOWN_NAME))
+    return names
+
+
 def collect_deadline_reminders(
     payload: Any,
     now: datetime,
@@ -171,6 +210,9 @@ def collect_deadline_reminders(
                 "deadline": deadline_jst,
                 "status": todo.get("status") or "",
                 "reason": reason,
+                "assignees": resolve_assignee_names(
+                    payload, todo.get("assigneeIds")
+                ),
             }
         )
     return items
@@ -188,8 +230,10 @@ def build_todo_remind_embed(items: list[dict[str, Any]]) -> discord.Embed:
     )
     for item in items:
         link = truncate(item.get("description") or "", MAX_FIELD_VALUE)
+        assignees = ", ".join(item.get("assignees") or []) or "なし"
         value = (
             f"期限: {item['deadline'].strftime('%Y/%m/%d %H:%M')} (JST)\n"
+            f"担当者: {assignees}\n"
             f"状態: {item['reason']}\n{link}"
         )
         embed.add_field(
@@ -214,6 +258,65 @@ def build_new_todo_embed(todos: list[dict[str, Any]]) -> discord.Embed:
             value=link,
             inline=False,
         )
+    return embed
+
+
+_TODO_UPDATE_LABELS = {
+    "title": "タイトル",
+    "description": "詳細",
+    "deadline": "期限",
+    "status": "状態",
+    "priority": "優先度",
+    "assignee": "担当者",
+    "tags": "タグ",
+}
+_TODO_STATUS_LABELS = {"todo": "未着手", "doing": "進行中", "done": "完了"}
+_TODO_PRIORITY_LABELS = {"high": "高", "medium": "中", "low": "低"}
+
+
+def format_todo_update_value(field: str, value: Any) -> str:
+    """Format one webhook change value for the update embed."""
+    if value is None or value == "":
+        return "なし"
+    text = str(value)
+    if field == "status":
+        return _TODO_STATUS_LABELS.get(text, text)
+    if field == "priority":
+        return _TODO_PRIORITY_LABELS.get(text, text)
+    if field == "deadline":
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(JST).strftime("%Y/%m/%d %H:%M")
+    return " ".join(text.split())
+
+
+def build_todo_update_embed(
+    todo: dict[str, Any], changes: list[Any]
+) -> discord.Embed:
+    """Build the embed announcing edits to one TodoTodo item."""
+    embed = discord.Embed(
+        title="トドTODO 更新",
+        description="トドTODO側でTODOが編集されました。",
+        color=COLOR_INFO,
+    )
+    lines: list[str] = []
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        field = str(change.get("field") or "")
+        label = _TODO_UPDATE_LABELS.get(field, field or "変更")
+        before = format_todo_update_value(field, change.get("before"))
+        after = format_todo_update_value(field, change.get("after"))
+        lines.append(f"{label}: {before} → {after}")
+    embed.add_field(
+        name=truncate(todo.get("title") or "(無題)", 100),
+        value=truncate("\n".join(lines) or "編集されました。", MAX_FIELD_VALUE),
+        inline=False,
+    )
     return embed
 
 
@@ -1004,9 +1107,10 @@ class TodoReminderScheduler:
 
 
     async def _handle_todo_webhook(self, request: web.Request) -> web.Response:
-        """Handle incoming TodoTodo webhook for new todo detection.
+        """Handle incoming TodoTodo webhook for TODO creation/updates.
 
-        Verifies HMAC-SHA256 signature and processes todo.created events.
+        Verifies HMAC-SHA256 signature and processes todo.created and
+        todo.updated events.
         """
         secret = self.config.todo_webhook_secret
         body = await request.read()
@@ -1028,15 +1132,84 @@ class TodoReminderScheduler:
             payload = json.loads(body)
         except json.JSONDecodeError:
             return web.Response(status=400, text="Invalid JSON")
+        if not isinstance(payload, dict):
+            return web.Response(status=400, text="Invalid payload")
 
-        events = payload.get("events") or []
+        events = payload.get("events")
+        if not isinstance(events, list):
+            events = []
+        # Todo (Vercel) sends a flat payload:
+        # {"event": "todo.created", "todo": {...}, "actorUserId": "..."} or
+        # {"event": "todo.updated", "todo": {...}, "changes": [...], ...}.
+        flat_type = payload.get("event")
+        if flat_type in ("todo.created", "todo.updated"):
+            flat_todo = payload.get("todo")
+            if isinstance(flat_todo, dict):
+                normalized = dict(flat_todo)
+                if "deadline" not in normalized and "due" in normalized:
+                    normalized["deadline"] = normalized["due"]
+                if flat_type == "todo.created" and not normalized.get("user_id"):
+                    actor = normalized.get("createdBy") or payload.get("actorUserId")
+                    if actor:
+                        normalized["user_id"] = str(actor)
+                normalized_event: dict[str, Any] = {
+                    "type": flat_type,
+                    "todo": normalized,
+                }
+                if flat_type == "todo.updated":
+                    changes = payload.get("changes")
+                    if isinstance(changes, list):
+                        normalized_event["changes"] = changes
+                    actor = payload.get("actorUserId")
+                    if actor:
+                        normalized_event["actorUserId"] = str(actor)
+                events.append(normalized_event)
+
         new_todos: list[dict[str, Any]] = []
         for event in events:
-            if event.get("type") != "todo.created":
+            if not isinstance(event, dict):
                 continue
-            todo = event.get("todo") or {}
+            event_type = event.get("type")
+            if event_type not in ("todo.created", "todo.updated"):
+                continue
+            todo = event.get("todo")
+            if not isinstance(todo, dict):
+                continue
             todo_id = str(todo.get("id") or "").strip()
             if not todo_id:
+                continue
+
+            if event_type == "todo.updated":
+                actor_id = str(event.get("actorUserId") or "").strip()
+                if self.todotodo.assistant_user_id is None:
+                    try:
+                        await self.todotodo.ensure_assistant_member()
+                    except TodoTodoError as exc:
+                        logger.warning(
+                            "Could not resolve assistant member for webhook "
+                            "update check: %s",
+                            exc,
+                        )
+                if (
+                    actor_id
+                    and self.todotodo.assistant_user_id is not None
+                    and actor_id == self.todotodo.assistant_user_id
+                ):
+                    continue
+                changes = event.get("changes")
+                if not isinstance(changes, list):
+                    changes = []
+                embed = build_todo_update_embed(todo, changes)
+                try:
+                    await self._send_remind(embed)
+                    logger.info(
+                        "Announced TodoTodo update via webhook: %s", todo_id
+                    )
+                except (discord.HTTPException, TodoTodoError):
+                    logger.exception(
+                        "Failed to announce webhook TodoTodo update %s",
+                        todo_id,
+                    )
                 continue
 
             # Idempotent dedup before doing any network work.
