@@ -62,6 +62,11 @@ def make_config(**overrides) -> Config:
         meeting_log_auto_post_channel_id=None,
         meeting_log_interval=timedelta(hours=72),
         meeting_log_window=timedelta(hours=72),
+        analytics_database_url=None,
+        activity_guild_id=None,
+        announce_channel_id=None,
+        activity_role_ids=(),
+        activity_excluded_channel_ids=(),
     )
     settings.update(overrides)
     return Config(**settings)

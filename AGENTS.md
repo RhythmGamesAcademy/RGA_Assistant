@@ -3,8 +3,11 @@
 Discord bot (`discord.py`) that watches configured Discord categories for ticket
 channels (managed by Ticket Tool) and posts one reminder N time after a channel
 was created. Reminder state persists in PostgreSQL. Also schedules lecture
-announcements/reminders via slash commands and integrates the shared TodoTodo
-app (Phase 5). Flat module project — no packages, cogs, or service layers.
+announcements/reminders via slash commands, integrates the shared TodoTodo
+app (Phase 5), records activity analytics / announcement reactions into a
+separate analytics PostgreSQL DB with `/activity` commands (Phase 7), and
+ships a Vercel web dashboard under `web/`. Flat module project — no packages,
+cogs, or service layers.
 
 - `main.py` — `RGAAssistant(discord.Client)`: event handlers, ticket reminder
   loop, embed builders, `/rga help` group, `CommandTree` sync, and pure helpers
@@ -28,6 +31,25 @@ app (Phase 5). Flat module project — no packages, cogs, or service layers.
 - `embeds.py` — shared embed colors (`COLOR_*`), `truncate`, `error_embed`,
   `success_embed`. Every bot message/response is an embed; only the operations
   mention is plain `content`.
+- `analytics.py` — Phase 7 activity analytics: pure helpers (JST date
+  conversion, `make_excerpt`, `average_interval_days` half-up via
+  `Decimal(ROUND_HALF_UP)`, emoji keys, `has_activity_permission`,
+  activity-only channel/thread exclusion, embed builders), `ActivityCommands`
+  (`/activity` group), and `AnalyticsTracker` (writes
+  messages/users/announcements/reactions to the analytics DB; all public
+  methods catch and log exceptions so analytics failures never break existing
+  features — backfill opts into strict re-raise via `raise_on_error=True`).
+- `analytics_database.py` — `AnalyticsDatabase`: separate-database PostgreSQL
+  access layer for activity analytics (`initialize()` creates `messages`,
+  `users`, `announcements`, `announcement_reactions` and indexes; all reads
+  aggregate in JST). Separate connection pool from `database.py`.
+- `web/` — Node.js web dashboard (Hono + Vercel Functions + Neon serverless):
+  `web/src/app.ts` routes, `auth.ts` OAuth2 state/session HMAC + role check,
+  `discord.ts` Discord OAuth2/API calls, `config.ts` env validation,
+  `db.ts`/`analytics.ts` SELECT aggregation + JST heatmap, `views/*.ts`
+  pages, `api/index.ts` Vercel entry, `api/dev.ts` local dev server
+  (`PORT` default 3000). Env vars in `web/.env.example` (do not read
+  `web/.env.local`).
 - `config.py` — env parsing into a frozen `Config`.
 - `database.py` — `ReminderDatabase` (tickets), `LectureDatabase` (lectures),
   and `TodoDatabase` (TodoTodo mapping/decisions), the only PostgreSQL access
@@ -38,13 +60,25 @@ app (Phase 5). Flat module project — no packages, cogs, or service layers.
   `RGA_RETENTION_DAYS` (90 by default); `--days` / `--dry-run` override it.
 - `tools/migrate_sqlite.py` — idempotent async CLI that copies the legacy SQLite
   state into PostgreSQL (`ON CONFLICT DO NOTHING`).
+- `tools/backfill_activity.py` — async CLI (`python -m tools.backfill_activity`)
+  that backfills past Discord history of `RGA_ACTIVITY_GUILD_ID` into the
+  analytics DB: accessible text channels and forum active/archived threads,
+  excluded channels/threads skipped for activity only (an excluded
+  announcement-channel body still imports announcements/reactions),
+  `Forbidden`/`HTTPException` channels logged and skipped; idempotent
+  (`ON CONFLICT DO NOTHING` for messages/announcements, reactions replaced per
+  announcement-channel body message). Uses strict tracker calls; any DB
+  write failure is counted, logged by exception class + message ID only, shown
+  in a failure summary, and exits 1 (as do disabled config, missing guild,
+  connection/init failure; open_pool/initialize failures log only exception
+  class name). Never logs message bodies/user names.
 - `deploy/rga-assistant.service` — systemd unit template.
 - `specification.md` — aspirational multi-phase spec. **Phases 2 (ticket
   reminder), 3 (lecture schedule), 4 (application image notification /
-  application status), 5 (TodoTodo integration), and 6 (meeting log,
-  `/meeting-log`) are implemented.** Inquiry
-  classification (the remaining Phase 4 item) does NOT exist. Don't scaffold
-  it unless asked.
+  application status), 5 (TodoTodo integration), 6 (meeting log,
+  `/meeting-log`), and 7 (activity analytics + web dashboard, `/activity`) are
+  implemented.** Inquiry classification (the remaining Phase 4 item) does NOT
+  exist. Don't scaffold it unless asked.
 
 ## Environment and commands
 
@@ -59,19 +93,30 @@ fail if run from another directory.
   - `.venv/Scripts/python.exe -m unittest discover -s tests`
 - Recreate elsewhere with `python -m venv .venv` + `pip install -r requirements.txt`.
 - Single test: `.venv/Scripts/python.exe -m unittest tests.test_database.ReminderDatabaseTests.test_registers_once_and_claims_when_due`
+- Backfill CLI: `.venv/Scripts/python.exe -m tools.backfill_activity`
 - DB-backed tests connect to `RGA_TEST_DATABASE_URL` and are **skipped** when it is
   unset. They truncate tables in each test, so point it at a disposable database.
-- No linter, formatter, typecheck, or CI is configured; `discord.py`,
-  `python-dotenv`, and `psycopg[binary,pool]` are the only deps. Requires Python
-  3.10+ (`int | None` syntax).
+  Analytics DB tests (`tests/test_analytics_database.py`) use a separate
+  `RGA_TEST_ANALYTICS_DATABASE_URL` (also skipped when unset; listed in
+  `.env.example`).
+- Web dashboard lives in `web/` with its own `package.json`:
+  - `cd web && npm install`
+  - `cd web && npm run dev` (`tsx api/dev.ts`; reads env from `process.env`, does
+    **not** auto-load `.env.local`; `PORT` default 3000)
+  - `cd web && npm test` (`vitest run`) and `cd web && npm run typecheck`
+    (`tsc --noEmit`)
+- Python side has no linter, formatter, typecheck, or CI configured; `discord.py`,
+  `python-dotenv`, and `psycopg[binary,pool]` are the only Python deps. Requires
+  Python 3.10+ (`int | None` syntax). Web deps are only in `web/package.json`.
 
 ## Config (`.env` + `.setting`, both KEY=VALUE, loaded by `load_env_files()` in `config.py`)
 
 - **Secrets live in `.env`**: `DISCORD_TOKEN`, `RGA_DATABASE_URL`,
   `RGA_TEST_DATABASE_URL`, `RGA_JEV_API_KEY`, `RGA_TODO_BASE_URL`,
-  `RGA_TODO_LIST_TOKEN`. **Deployment-specific settings live in `.setting`**:
-  everything else below. Templates: `.env.example` / `.setting.example`
-  (`.env` and `.setting` are gitignored).
+  `RGA_TODO_LIST_TOKEN`, `RGA_ANALYTICS_DATABASE_URL`. **Deployment-specific
+  settings live in `.setting`**: everything else below. Templates:
+  `.env.example` / `.setting.example` (`.env`, `.env.local`, and `.setting` are
+  gitignored).
 - Load order matters: OS environment variables win over both files, and
   `.setting` wins over `.env` for duplicated keys (don't duplicate keys).
   Missing files are fine; required keys missing → startup error.
@@ -119,6 +164,26 @@ fail if run from another directory.
   empty = no periodic runs), `RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID`
   (single post channel; unset with sources set = periodic runs log an
   error and post nothing), `RGA_MEETING_LOG_INTERVAL_HOURS` (default 72).
+- Activity analytics (Phase 7): enabled only when `RGA_ANALYTICS_DATABASE_URL`
+  (in `.env`, separate analytics PostgreSQL/Neon DB — never the bot's main DB)
+  **and** `RGA_ACTIVITY_GUILD_ID` (`.setting`) are both set; URL without guild
+  ID is a startup config error. `RGA_ANNOUNCE_CHANNEL_ID` (unset = no
+  announcement recording, `/activity announcements` errors, `/activity day`
+  shows no announcements), `RGA_ACTIVITY_ROLE_IDS` (comma-separated; empty =
+  administrators only), `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` (comma-separated;
+  excludes channels and their child threads from activity only — announcement
+  channel body announcements/reactions/deletes/startup sync and backfill still
+  work when that channel is excluded). Target guild is fixed by
+  `RGA_ACTIVITY_GUILD_ID`; `/activity` is only registered when analytics is
+  enabled and rejects other guilds/DMs.
+- Web dashboard env vars (Vercel / `web/.env.example`, all 7 required):
+  `RGA_ANALYTICS_DATABASE_URL` (use a read-only DB role where possible),
+  `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_GUILD_ID`,
+  `DISCORD_ALLOWED_ROLE_IDS` (comma-separated, at least one required),
+  `SESSION_SECRET`, `APP_ORIGIN`. Missing/blank values fail fast listing only
+  variable names; `SESSION_SECRET` must be >=32 chars and `APP_ORIGIN` must be
+  an `http(s)://` origin with no trailing slash. Discord OAuth2 redirect URL is
+  `<APP_ORIGIN>/auth/callback`; scope is `identify guilds.members.read`.
 - Legacy vars still read: `RGA_TICKET_CATEGORY_ID`, `RGA_REMINDER_DAYS`.
 - Invalid config exits with a message. Discord **Message Content Intent** and
   **Server Members Intent** must be
@@ -262,6 +327,52 @@ fail if run from another directory.
   and 60s timeout; 4xx fails immediately; URLs and the API key are never
   logged — only statuses or exception class names. `meeting_logs` rows are NOT
   purged by `tools.purge` and are not part of `tools.migrate_sqlite`.
+- Activity analytics (Phase 7, `analytics.py` / `analytics_database.py`):
+  analytics uses its own `AsyncConnectionPool` on `RGA_ANALYTICS_DATABASE_URL`
+  (separate DB from the bot's `RGA_DATABASE_URL`; opened in `setup_hook` and
+  closed in `close`; open/initialize failure logs only the exception class name,
+  closes the pool, leaves analytics disabled, and never blocks bot startup;
+  analytics tables are not touched by `tools.purge` or
+  `tools.migrate_sqlite`). Only message **metadata** is stored — never message
+  bodies; announcements store a 120-char excerpt of the first non-empty line
+  (whitespace collapsed, `…` on truncation). Activity counts only normal human
+  messages (`default` / `reply` / `thread_starter_message`; bots and webhooks
+  excluded) in `RGA_ACTIVITY_GUILD_ID`, in non-excluded channels for activity
+  only (excluded parent also excludes child threads). Announcements record ONLY top-level
+  messages in the `RGA_ANNOUNCE_CHANNEL_ID` channel body (threads under it are
+  activity, not announcements) — bot/webhook posts ARE included as
+  announcements; an excluded announcement-channel body still records
+  announcements/reactions/deletes (exclusion applies only to activity);
+  reactions are recorded only for non-bot humans on that
+  channel body (`emoji` key is the unicode char or `name:id` for custom
+  emoji). Raw events: `on_raw_reaction_add/remove`, `on_raw_message_delete`
+  (sets `announcements.deleted_at`; deleted announcements are excluded from
+  lists/counts), `on_member_update` (display-name refresh). `on_ready` syncs
+  announcements (and their reactions) from the last 30 days (max 1000 messages);
+  `online` message processing runs existing ticket/application handling first
+  and analytics afterward in `finally`. Tracker failures are caught and logged
+  and never break existing bot features. All day boundaries are JST; a
+  **regular** is a user with >=10 distinct active JST days in the last 30 days
+  (today inclusive, `today-29..today`); average interval = `30 / active_days`
+  rounded half-up (not banker's rounding) to one decimal (`null`/`-` when 0).
+  `tools/backfill_activity.py` uses strict tracker calls and exits 1 on any
+  DB write failure (with failure summary) as well as disabled config/guild/
+  connection/init failures; it is idempotent and covers text channels + forum
+  active/archived threads.
+- Web dashboard (`web/`): all 7 env vars required (fail fast listing names
+  only); OAuth2 scope `identify guilds.members.read`, redirect URI
+  `<APP_ORIGIN>/auth/callback`, guild member roles checked against
+  `DISCORD_ALLOWED_ROLE_IDS` (403 when no match); session is an HMAC-SHA256
+  signed HttpOnly SameSite=Lax cookie valid 7 days (`Secure` when `APP_ORIGIN`
+  starts with `https://`), OAuth `state` valid 10 min. `state` and session
+  tokens are purpose-bound in the HMAC signing input so neither can be replayed
+  as the other; session payload is the Discord numeric user ID (17-20 digits)
+  validated on read; failed callback paths also clear the state cookie. Routes `/healthz`
+  (unauthenticated `ok`), `/auth/login`, `/auth/callback`, `POST /auth/logout`,
+  `/`, `/announcements`, `/regulars`, `/daily` (auth pages redirect to
+  `/auth/login` and send `Cache-Control: no-store`; period `days=7|30|90|all`,
+  default 30). Never log env values, tokens, or client secrets. `web/` is its
+  own Node project; do not read `web/.env.local`.
 - Commands are global-synced in `setup_hook`; invites need the
   `applications.commands` scope.
 - psycopg's async connections refuse Windows' default `ProactorEventLoop`. Call

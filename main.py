@@ -8,7 +8,14 @@ import psycopg
 from aiohttp import web
 from discord import app_commands
 from discord.ext import tasks
+from psycopg_pool import AsyncConnectionPool
 
+from analytics import (
+    ActivityCommands,
+    AnalyticsTracker,
+    REGULAR_WINDOW_DAYS,
+)
+from analytics_database import AnalyticsDatabase
 from config import Config, load_config
 from database import (
     LectureDatabase,
@@ -503,13 +510,20 @@ class RGAAssistant(discord.Client):
     def __init__(self, config: Config) -> None:
         super().__init__(
             intents=discord.Intents(
-                guilds=True, messages=True, message_content=True, members=True
+                guilds=True,
+                messages=True,
+                message_content=True,
+                members=True,
+                reactions=True,
             )
         )
         self.config = config
         self.pool = None
         self.database: ReminderDatabase | None = None
         self.lecture_database: LectureDatabase | None = None
+        self.analytics_pool: AsyncConnectionPool | None = None
+        self.analytics_database: AnalyticsDatabase | None = None
+        self.analytics_tracker: AnalyticsTracker | None = None
         self.tree = app_commands.CommandTree(self)
         self.lecture_scheduler: LectureScheduler | None = None
         self.jev_session: aiohttp.ClientSession | None = None
@@ -540,11 +554,45 @@ class RGAAssistant(discord.Client):
         self.lecture_database = LectureDatabase(self.pool)
         await self.database.initialize()
         await self.lecture_database.initialize()
+        if self.config.analytics_database_url and self.config.activity_guild_id:
+            try:
+                self.analytics_pool = await open_pool(
+                    self.config.analytics_database_url
+                )
+                self.analytics_database = AnalyticsDatabase(
+                    self.analytics_pool
+                )
+                await self.analytics_database.initialize()
+                self.analytics_tracker = AnalyticsTracker(
+                    self.config, self.analytics_database
+                )
+            except Exception as exc:
+                logger.error(
+                    "Activity analytics disabled: failed to initialize "
+                    "analytics database (%s)",
+                    type(exc).__name__,
+                )
+                pool = self.analytics_pool
+                self.analytics_pool = None
+                self.analytics_database = None
+                self.analytics_tracker = None
+                if pool is not None:
+                    try:
+                        await pool.close()
+                    except Exception as close_exc:
+                        logger.error(
+                            "Failed to close analytics connection pool (%s)",
+                            type(close_exc).__name__,
+                        )
         self.lecture_scheduler = LectureScheduler(
             self, self.config, self.lecture_database
         )
         self.tree.add_command(LectureCommands(self.config, self.lecture_database))
         self.tree.add_command(RGACommands(self.config, self.database))
+        if self.analytics_database is not None:
+            self.tree.add_command(
+                ActivityCommands(self.config, self.analytics_database)
+            )
         if self.config.todo_base_url and self.config.todo_list_token:
             self.todo_session = aiohttp.ClientSession()
             self.todo_client = TodoTodoClient(
@@ -628,6 +676,9 @@ class RGAAssistant(discord.Client):
         if self.meeting_session is not None:
             await self.meeting_session.close()
             self.meeting_session = None
+        if self.analytics_pool is not None:
+            await self.analytics_pool.close()
+            self.analytics_pool = None
         if self.pool is not None:
             await self.pool.close()
             self.pool = None
@@ -666,6 +717,15 @@ class RGAAssistant(discord.Client):
             self.config.meeting_log_auto_post_channel_id,
             int(self.config.meeting_log_interval.total_seconds() // 3600),
         )
+        logger.info(
+            "Activity analytics feature: %s; guild=%s; announce channel=%s; "
+            "allowed roles=%s; excluded channels=%s",
+            "enabled" if self.analytics_database is not None else "disabled",
+            self.config.activity_guild_id,
+            self.config.announce_channel_id,
+            self.config.activity_role_ids,
+            self.config.activity_excluded_channel_ids,
+        )
         scanned = 0
         for guild in self.guilds:
             for channel in guild.text_channels:
@@ -676,6 +736,28 @@ class RGAAssistant(discord.Client):
             "Startup scan found %s text channels in monitored categories",
             scanned,
         )
+        if (
+            self.analytics_tracker is not None
+            and self.config.activity_guild_id is not None
+        ):
+            guild = self.get_guild(self.config.activity_guild_id)
+            if guild is None:
+                logger.warning(
+                    "Activity guild %s was not found; skipping announcement sync",
+                    self.config.activity_guild_id,
+                )
+            else:
+                since = datetime.now(timezone.utc) - timedelta(
+                    days=REGULAR_WINDOW_DAYS
+                )
+                try:
+                    await self.analytics_tracker.sync_recent_announcements(
+                        guild, since
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to sync recent announcements for analytics"
+                    )
 
     async def on_guild_channel_create(
         self, channel: discord.abc.GuildChannel
@@ -718,26 +800,88 @@ class RGAAssistant(discord.Client):
             await self._safe_register_ticket(after)
 
     async def on_message(self, message: discord.Message) -> None:
-        if (
-            message.author.bot
-            or message.webhook_id is not None
-            or message.guild is None
-            or not isinstance(message.channel, discord.TextChannel)
-        ):
+        try:
+            if (
+                message.author.bot
+                or message.webhook_id is not None
+                or message.guild is None
+                or not isinstance(message.channel, discord.TextChannel)
+            ):
+                return
+
+            if self._has_image_attachment(message):
+                await self._notify_application_image(message)
+
+            if self._matches_trigger(message):
+                if await self.database.cancel(message.channel.id):
+                    logger.info(
+                        "Cancelled ticket reminder after %s trigger in channel %s",
+                        self.config.cancel_trigger,
+                        message.channel.id,
+                    )
+
+            await self._update_application_status(message)
+        finally:
+            if self.analytics_tracker is not None:
+                try:
+                    await self.analytics_tracker.process_message(message)
+                except Exception:
+                    logger.exception(
+                        "Failed to record analytics for message %s",
+                        getattr(message, "id", None),
+                    )
+
+    async def on_raw_reaction_add(
+        self, payload: discord.RawReactionActionEvent
+    ) -> None:
+        if self.analytics_tracker is None:
             return
+        try:
+            await self.analytics_tracker.record_reaction_add(payload)
+        except Exception:
+            logger.exception(
+                "Failed to record analytics reaction add for message %s",
+                getattr(payload, "message_id", None),
+            )
 
-        if self._has_image_attachment(message):
-            await self._notify_application_image(message)
+    async def on_raw_reaction_remove(
+        self, payload: discord.RawReactionActionEvent
+    ) -> None:
+        if self.analytics_tracker is None:
+            return
+        try:
+            await self.analytics_tracker.record_reaction_remove(payload)
+        except Exception:
+            logger.exception(
+                "Failed to record analytics reaction remove for message %s",
+                getattr(payload, "message_id", None),
+            )
 
-        if self._matches_trigger(message):
-            if await self.database.cancel(message.channel.id):
-                logger.info(
-                    "Cancelled ticket reminder after %s trigger in channel %s",
-                    self.config.cancel_trigger,
-                    message.channel.id,
-                )
+    async def on_raw_message_delete(
+        self, payload: discord.RawMessageDeleteEvent
+    ) -> None:
+        if self.analytics_tracker is None:
+            return
+        try:
+            await self.analytics_tracker.record_message_delete(payload)
+        except Exception:
+            logger.exception(
+                "Failed to record analytics message delete for message %s",
+                getattr(payload, "message_id", None),
+            )
 
-        await self._update_application_status(message)
+    async def on_member_update(
+        self, before: discord.Member, after: discord.Member
+    ) -> None:
+        if self.analytics_tracker is None:
+            return
+        try:
+            await self.analytics_tracker.record_member_update(before, after)
+        except Exception:
+            logger.exception(
+                "Failed to record analytics member update for user %s",
+                getattr(after, "id", None),
+            )
 
     async def _update_application_status(self, message: discord.Message) -> None:
         """Record or re-evaluate the application status of a ticket channel."""

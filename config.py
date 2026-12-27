@@ -274,6 +274,11 @@ class Config:
     meeting_log_auto_post_channel_id: int | None = None
     meeting_log_interval: timedelta = timedelta(hours=72)
     meeting_log_window: timedelta = timedelta(hours=72)
+    analytics_database_url: str | None = None
+    activity_guild_id: int | None = None
+    announce_channel_id: int | None = None
+    activity_role_ids: tuple[int, ...] = ()
+    activity_excluded_channel_ids: tuple[int, ...] = ()
 
 
 def load_config() -> Config:
@@ -485,6 +490,31 @@ def load_config() -> Config:
         "RGA_MEETING_LOG_INTERVAL_HOURS",
     )
     meeting_log_interval = timedelta(hours=meeting_log_interval_hours)
+    analytics_database_url = (
+        os.getenv("RGA_ANALYTICS_DATABASE_URL", "").strip() or None
+    )
+    activity_guild_id = parse_optional_id(
+        os.getenv("RGA_ACTIVITY_GUILD_ID", ""),
+        "RGA_ACTIVITY_GUILD_ID",
+    )
+    announce_channel_id = parse_optional_id(
+        os.getenv("RGA_ANNOUNCE_CHANNEL_ID", ""),
+        "RGA_ANNOUNCE_CHANNEL_ID",
+    )
+    activity_role_ids = parse_discord_ids(
+        os.getenv("RGA_ACTIVITY_ROLE_IDS", ""),
+        "RGA_ACTIVITY_ROLE_IDS",
+        allow_empty=True,
+    )
+    activity_excluded_channel_ids = parse_discord_ids(
+        os.getenv("RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS", ""),
+        "RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS",
+        allow_empty=True,
+    )
+    if analytics_database_url is not None and activity_guild_id is None:
+        raise ValueError(
+            "RGA_ACTIVITY_GUILD_ID is required when RGA_ANALYTICS_DATABASE_URL is set."
+        )
     return Config(
         discord_token=token,
         ticket_category_ids=category_ids,
@@ -527,4 +557,9 @@ def load_config() -> Config:
         meeting_log_auto_post_channel_id=meeting_log_auto_post_channel_id,
         meeting_log_interval=meeting_log_interval,
         meeting_log_window=meeting_log_window,
+        analytics_database_url=analytics_database_url,
+        activity_guild_id=activity_guild_id,
+        announce_channel_id=announce_channel_id,
+        activity_role_ids=activity_role_ids,
+        activity_excluded_channel_ids=activity_excluded_channel_ids,
     )
