@@ -28,6 +28,7 @@ from embeds import (
     success_embed,
     truncate,
 )
+from github import GitHubWebhookHandler
 from jev import (
     JevError,
     assessment_to_status,
@@ -518,7 +519,8 @@ class RGAAssistant(discord.Client):
         self.todo_database: TodoDatabase | None = None
         self.todo_scheduler: TodoRegistrationScheduler | None = None
         self.todo_reminder: TodoReminderScheduler | None = None
-        self._todo_webhook_runner: web.AppRunner | None = None
+        self.github_webhook: GitHubWebhookHandler | None = None
+        self._webhook_runner: web.AppRunner | None = None
         self.meeting_session: aiohttp.ClientSession | None = None
         self.meeting_client: GeminiClient | None = None
         self.meeting_log_database: MeetingLogDatabase | None = None
@@ -567,20 +569,6 @@ class RGAAssistant(discord.Client):
                 self, self.todo_client, self.config, self.todo_database
             )
             self.todo_reminder.start()
-            # Start webhook server if configured (port is required; secret is optional)
-            if self.config.todo_webhook_port:
-                app = web.Application()
-                app.router.add_post('/webhook/todotodo', self.todo_reminder._handle_todo_webhook)
-                runner = web.AppRunner(app)
-                await runner.setup()
-                site = web.TCPSite(runner, '0.0.0.0', self.config.todo_webhook_port)
-                await site.start()
-                self._todo_webhook_runner = runner
-                logger.info(
-                    "TodoTodo webhook server started on port %s (signature verification: %s)",
-                    self.config.todo_webhook_port,
-                    "enabled" if self.config.todo_webhook_secret else "disabled",
-                )
         self.tree.add_command(
             TodoCommands(self.config, self.todo_database, self.todo_client)
         )
@@ -606,6 +594,31 @@ class RGAAssistant(discord.Client):
                     self.meeting_client,
                 )
                 self.meeting_log_scheduler.start()
+        if self.config.github_notify_channel_id is not None:
+            self.github_webhook = GitHubWebhookHandler(self, self.config)
+        if self.config.todo_webhook_port and (
+            self.todo_reminder is not None or self.github_webhook is not None
+        ):
+            app = web.Application()
+            if self.todo_reminder is not None:
+                app.router.add_post(
+                    "/webhook/todotodo", self.todo_reminder._handle_todo_webhook
+                )
+            if self.github_webhook is not None:
+                app.router.add_post(
+                    "/webhook/github", self.github_webhook.handle_webhook
+                )
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", self.config.todo_webhook_port)
+            await site.start()
+            self._webhook_runner = runner
+            logger.info(
+                "Webhook server started on port %s (TodoTodo: %s, GitHub: %s)",
+                self.config.todo_webhook_port,
+                "enabled" if self.todo_reminder is not None else "disabled",
+                "enabled" if self.github_webhook is not None else "disabled",
+            )
         self.reminder_loop.start()
         self.lecture_scheduler.start()
         try:
@@ -616,9 +629,9 @@ class RGAAssistant(discord.Client):
 
     async def close(self) -> None:
         logger.info("Shutting down RGA Assistant")
-        if self._todo_webhook_runner is not None:
-            await self._todo_webhook_runner.cleanup()
-            self._todo_webhook_runner = None
+        if self._webhook_runner is not None:
+            await self._webhook_runner.cleanup()
+            self._webhook_runner = None
         if self.jev_session is not None:
             await self.jev_session.close()
             self.jev_session = None
