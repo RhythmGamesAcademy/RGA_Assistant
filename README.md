@@ -240,7 +240,9 @@ python -m tools.retry --list     # 失敗状態を一覧表示
 | `/rga failures` | 送信に失敗したチケットリマインダーを一覧表示します。 | `RGA_LECTURE_ROLE_IDS` のロール保持者または管理者 |
 | `/rga retry` | 失敗した送信を再試行対象に戻します。 | 同上 |
 | `/todo decide` | チケットのTODOを決着させます（承認／却下を選択）。決着するチケットをパラメータで指定し、`RGA_TODO_DECIDE_CHANNELS` で設定したカテゴリ別の決着用チャンネルからのみ実行できます。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
-| `/todo mention` | TODO関連の通知（期限リマインド・新規TODO通知）に運営メンションを付けるかを切り替えます。既定はオフです。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo link` | TodoユーザーとDiscordユーザーを紐付けます。`todo_user` にTodoユーザーの名前またはIDを指定し、`discord_user` を省略した場合は実行者を紐付けます。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo unlink` | TodoユーザーとDiscordユーザーの紐付けを解除します。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo mention` | TODO関連の通知（期限リマインド・新規TODO通知・更新通知）に運営メンションを付けるかを切り替えます。既定はオフです。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
 
 `RGA_LECTURE_ROLE_IDS` が空の場合、`create` / `edit` / `cancel` は管理者のみ
 実行できます。
@@ -301,6 +303,16 @@ TODO操作の履歴にはBotが操作者として記録されます。
     新しい判断として上書きされ、変更内容がメモに追記されます。
     決着済みのTODOへの判断はメモ追記のみ行われます。
 - `doing`（判断中）はBotが操作しません。モデレータがトドTODO側で手動運用します。
+- **担当者の紐付け**: トドTODOの管理画面でメンバーごとにDiscordユーザーIDを設定するか、
+  `/todo link <Todoユーザー> [Discordユーザー]` で紐付けます。解除は管理画面でIDを空にするか、
+  `/todo unlink <Todoユーザー>` を実行します（紐付けはTodo側の `users.discord_user_id` に保存されます）。
+- **担当者へのメンション**: トドTODOでTODOの担当者が割り当てられると、新たに追加された
+  担当者のうちDiscordユーザーIDが紐付いている人へ、`RGA_TODO_REMIND_CHANNEL_ID` の
+  チャンネル投稿内でメンションします（DMではありません）。`todo.updated` Webhook の
+  差分（`addedAssigneeIds`）を使うため、以前から担当している人には再通知しません。
+  TODO作成時に担当者が設定されている場合も対象です。操作者自身のDiscordアカウントと
+  Discord未紐付けの担当者は除外します。このメンションは `/todo mention` の運営メンション設定とは
+  独立して動作します。
 - **期限リマインド**: `RGA_TODO_REMIND_CHANNEL_ID` を設定すると、毎日
   `RGA_TODO_REMIND_TIME`（JST・既定19:00）に、期限の1日前の未決着TODOと
   期限切れの未決着TODOをまとめて1件通知します。通知は `@silent` 相当
@@ -311,11 +323,13 @@ TODO操作の履歴にはBotが操作者として記録されます。
   決着（done）したTODOは対象外になります。
   メンションの有無は `/todo mention`（オン／オフ）で切り替えられます
   （既定はオフ。設定は PostgreSQL に保存され、再起動でも維持されます）。
-- **新規TODOの通知**: トドTODO側で `todo.created` Webhook を受信したとき、
-  同じチャンネルに新規TODOを通知します（`@silent` 相当）。受信には
-  `RGA_TODO_WEBHOOK_SECRET` と `RGA_TODO_WEBHOOK_PORT` の設定が必要です
+- **新規TODOの通知・更新通知**: トドTODO側で `todo.created` Webhook を受信したとき、
+  同じチャンネルに新規TODOを通知します（`@silent` 相当）。`todo.updated` Webhook を
+  受信したときは、変更内容（担当者・タイトル・状態・優先度・期限）を更新通知として投稿します。
+  受信には `RGA_WEBHOOK_PORT` と `RGA_TODO_WEBHOOK_SECRET` の設定が必要です
   （`POST /webhook/todotodo`、`X-Todo-Signature-256` で署名検証）。
   検知済みのTODOは PostgreSQL に記録されるため、再配達でも重複通知しません。
+  Bot自身（`RGA Assistant`）による更新は通知・メンションの対象外です。
 
 トドTODOのAPIトークンは秘密情報のため `.env` で管理し、ソース・ログ・チャットには
 出力しません。Botはリスト削除・メンバー削除・TODO削除など、危険なエンドポイントを

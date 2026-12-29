@@ -13,10 +13,12 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 import discord
@@ -64,6 +66,13 @@ TODO_REMIND_TICK_SECONDS = 60
 
 # Webhook未設定時の代替: 新規TODO検知ポーリング間隔 (秒)。
 TODO_NEW_TODO_POLL_SECONDS = 30 * 60
+
+# `/todo link` の入力候補用にメンバー一覧をキャッシュする秒数。
+TODO_USERS_CACHE_SECONDS = 30.0
+
+# Discord ユーザーID (snowflake) の形式。Todo 側の検証と同じ 17〜19 桁。
+_DISCORD_USER_ID_PATTERN = re.compile(r"^[0-9]{17,19}$")
+_DISCORD_USER_ID_MAX = (1 << 63) - 1
 
 # Bot 内の JST 固定 (main.py と同じ扱い)。
 JST = timezone(timedelta(hours=9), name="JST")
@@ -165,6 +174,80 @@ def resolve_assignee_names(payload: Any, assignee_ids: Any) -> list[str]:
         seen.add(assignee_id)
         names.append(name_by_id.get(assignee_id, ASSIGNEE_UNKNOWN_NAME))
     return names
+
+
+def parse_discord_user_id(value: Any) -> int | None:
+    """Return a validated Discord user ID (snowflake) as int, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not _DISCORD_USER_ID_PATTERN.match(text):
+        return None
+    discord_id = int(text)
+    if discord_id > _DISCORD_USER_ID_MAX:
+        return None
+    return discord_id
+
+
+def resolve_assignment_mentions(
+    users: Any,
+    assignee_ids: Any,
+    actor_user_id: Any = None,
+) -> list[int]:
+    """Resolve newly assigned Todo users to Discord user IDs to mention.
+
+    ``users`` is the webhook's ``users`` list (``{id, name, discordUserId}``).
+    Members without a linked Discord user ID are skipped. The actor's own
+    Discord account is skipped so assigning a TODO to yourself never mentions
+    you. Callers pass only newly added assignee IDs so members who were
+    already assigned (and mentioned before) are not mentioned again.
+    """
+    if not isinstance(assignee_ids, list) or not assignee_ids:
+        return []
+    discord_by_user_id: dict[str, int | None] = {}
+    actor_key = str(actor_user_id or "").strip()
+    actor_discord_id: int | None = None
+    if isinstance(users, list):
+        for user in users:
+            if not isinstance(user, dict):
+                continue
+            user_id = str(user.get("id") or "").strip()
+            if not user_id:
+                continue
+            discord_id = parse_discord_user_id(user.get("discordUserId"))
+            discord_by_user_id[user_id] = discord_id
+            if actor_key and user_id == actor_key:
+                actor_discord_id = discord_id
+    mentions: list[int] = []
+    for raw_id in assignee_ids:
+        user_id = str(raw_id or "").strip()
+        if not user_id:
+            continue
+        discord_id = discord_by_user_id.get(user_id)
+        if discord_id is None or discord_id == actor_discord_id:
+            continue
+        if discord_id not in mentions:
+            mentions.append(discord_id)
+    return mentions
+
+
+def find_todo_user(users: Any, query: str) -> dict[str, Any] | None:
+    """Resolve a Todo member by id first, then by exact name."""
+    key = (query or "").strip()
+    if not key or not isinstance(users, list):
+        return None
+    members = [
+        user
+        for user in users
+        if isinstance(user, dict) and str(user.get("id") or "").strip()
+    ]
+    for user in members:
+        if str(user.get("id")).strip() == key:
+            return user
+    for user in members:
+        if str(user.get("name") or "") == key:
+            return user
+    return None
 
 
 def collect_deadline_reminders(
@@ -403,6 +486,7 @@ class TodoTodoClient:
         self._base_url = base_url.strip().rstrip("/")
         self._list_token = list_token
         self.assistant_user_id: str | None = None
+        self._users_cache: tuple[float, list[dict[str, Any]]] | None = None
 
     async def ensure_assistant_member(self) -> str:
         """Make sure ``RGA Assistant`` is a list member and return its id."""
@@ -416,7 +500,41 @@ class TodoTodoClient:
         if not user_id:
             raise TodoTodoError("TodoTodo API returned no userId after joining.")
         self.assistant_user_id = user_id
+        self._users_cache = None
         return user_id
+
+    async def list_users(self, use_cache: bool = False) -> list[dict[str, Any]]:
+        """Fetch list members. ``use_cache`` is for command autocomplete."""
+        now = time.monotonic()
+        if (
+            use_cache
+            and self._users_cache is not None
+            and now - self._users_cache[0] < TODO_USERS_CACHE_SECONDS
+        ):
+            return self._users_cache[1]
+        data = await self._request("GET", "")
+        users = [
+            user
+            for user in (data or {}).get("users") or []
+            if isinstance(user, dict)
+        ]
+        self._users_cache = (now, users)
+        return users
+
+    async def set_user_discord_id(
+        self,
+        user_id: str,
+        discord_user_id: str | None,
+    ) -> dict[str, Any]:
+        """Link (or unlink with ``None``) a Discord user to a Todo member."""
+        payload: dict[str, Any] = {"discordUserId": discord_user_id}
+        if self.assistant_user_id is not None:
+            payload["userId"] = self.assistant_user_id
+        data = await self._request(
+            "PATCH", f"/users/{quote(user_id, safe='')}", payload
+        )
+        self._users_cache = None
+        return data if isinstance(data, dict) else {}
 
     async def create_todo(self, title: str, description: str = "") -> str:
         """Create a TODO item and return its id."""
@@ -852,6 +970,167 @@ class TodoCommands(app_commands.Group):
             )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    async def _link_todo_user_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest Todo members for ``/todo link`` and ``/todo unlink``."""
+        if self.client is None:
+            return []
+        try:
+            users = await self.client.list_users(use_cache=True)
+        except TodoTodoError:
+            return []
+        needle = (current or "").strip().casefold()
+        choices: list[app_commands.Choice[str]] = []
+        for user in users:
+            user_id = str(user.get("id") or "").strip()
+            name = str(user.get("name") or "").strip()
+            if not user_id or not name:
+                continue
+            if needle and needle not in name.casefold():
+                continue
+            choices.append(
+                app_commands.Choice(name=truncate(name, 100), value=user_id)
+            )
+            if len(choices) >= 25:
+                break
+        return choices
+
+    async def _ensure_todo_client(
+        self, interaction: discord.Interaction
+    ) -> TodoTodoClient | None:
+        if self.client is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "トドTODO連携が有効になっていません。"
+                    "`RGA_TODO_BASE_URL` と `RGA_TODO_LIST_TOKEN` を "
+                    "`.env` に設定してください。"
+                ),
+                ephemeral=True,
+            )
+            return None
+        return self.client
+
+    async def _resolve_todo_user(
+        self, interaction: discord.Interaction, query: str
+    ) -> dict[str, Any] | None:
+        assert self.client is not None
+        try:
+            users = await self.client.list_users()
+        except TodoTodoError as exc:
+            logger.error("Failed to load TodoTodo members: %s", exc)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "トドTODOのメンバー一覧を取得できませんでした。"
+                    "しばらくしてからもう一度お試しください。"
+                ),
+                ephemeral=True,
+            )
+            return None
+        user = find_todo_user(users, query)
+        if user is None:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    f"Todoユーザー「{truncate(query, 100)}」が見つかりません。"
+                ),
+                ephemeral=True,
+            )
+        return user
+
+    @app_commands.command(
+        name="link",
+        description="TodoユーザーとDiscordユーザーを紐付けます。",
+    )
+    @app_commands.describe(
+        todo_user="紐付けるTodoユーザー（名前または候補から選択）",
+        discord_user="紐付けるDiscordユーザー（省略時は自分）",
+    )
+    @app_commands.autocomplete(todo_user=_link_todo_user_autocomplete)
+    async def link(
+        self,
+        interaction: discord.Interaction,
+        todo_user: str,
+        discord_user: discord.User | None = None,
+    ) -> None:
+        if not await self._ensure_permission(interaction):
+            return
+        client = await self._ensure_todo_client(interaction)
+        if client is None:
+            return
+        target = await self._resolve_todo_user(interaction, todo_user)
+        if target is None:
+            return
+        target_id = str(target.get("id"))
+        target_name = str(target.get("name") or "")
+        discord_target = discord_user or interaction.user
+        try:
+            await client.set_user_discord_id(target_id, str(discord_target.id))
+        except TodoTodoError as exc:
+            logger.error("Failed to link TodoTodo member %s: %s", target_id, exc)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Discordユーザーの紐付けに失敗しました。"
+                    "しばらくしてからもう一度お試しください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        embed = success_embed(
+            "Discordユーザーを紐付けました",
+            f"Todoユーザー「{truncate(target_name, 100)}」に "
+            f"<@{discord_target.id}> を紐付けました。",
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(
+        name="unlink",
+        description="TodoユーザーとDiscordユーザーの紐付けを解除します。",
+    )
+    @app_commands.describe(
+        todo_user="紐付けを解除するTodoユーザー（名前または候補から選択）",
+    )
+    @app_commands.autocomplete(todo_user=_link_todo_user_autocomplete)
+    async def unlink(
+        self,
+        interaction: discord.Interaction,
+        todo_user: str,
+    ) -> None:
+        if not await self._ensure_permission(interaction):
+            return
+        client = await self._ensure_todo_client(interaction)
+        if client is None:
+            return
+        target = await self._resolve_todo_user(interaction, todo_user)
+        if target is None:
+            return
+        target_id = str(target.get("id"))
+        target_name = str(target.get("name") or "")
+        try:
+            await client.set_user_discord_id(target_id, None)
+        except TodoTodoError as exc:
+            logger.error(
+                "Failed to unlink TodoTodo member %s: %s", target_id, exc
+            )
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Discordユーザーの紐付け解除に失敗しました。"
+                    "しばらくしてからもう一度お試しください。"
+                ),
+                ephemeral=True,
+            )
+            return
+        embed = success_embed(
+            "Discordユーザーの紐付けを解除しました",
+            f"Todoユーザー「{truncate(target_name, 100)}」の紐付けを解除しました。",
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
 
 class TodoRegistrationScheduler:
     """Registers TodoTodo items for tickets with a detected application image."""
@@ -1156,16 +1435,22 @@ class TodoReminderScheduler:
                     "type": flat_type,
                     "todo": normalized,
                 }
+                if isinstance(payload.get("users"), list):
+                    normalized_event["users"] = payload.get("users")
                 if flat_type == "todo.updated":
                     changes = payload.get("changes")
                     if isinstance(changes, list):
                         normalized_event["changes"] = changes
+                    added = payload.get("addedAssigneeIds")
+                    if isinstance(added, list):
+                        normalized_event["addedAssigneeIds"] = added
                     actor = payload.get("actorUserId")
                     if actor:
                         normalized_event["actorUserId"] = str(actor)
                 events.append(normalized_event)
 
         new_todos: list[dict[str, Any]] = []
+        new_todo_mentions: list[int] = []
         for event in events:
             if not isinstance(event, dict):
                 continue
@@ -1200,8 +1485,17 @@ class TodoReminderScheduler:
                 if not isinstance(changes, list):
                     changes = []
                 embed = build_todo_update_embed(todo, changes)
+                # 担当者の差分のうち新たに追加された人だけをメンションする。
+                # 以前から担当している人(既にメンション済み)には飛ばさない。
+                mention_user_ids = resolve_assignment_mentions(
+                    event.get("users"),
+                    event.get("addedAssigneeIds"),
+                    actor_id,
+                )
                 try:
-                    await self._send_remind(embed)
+                    await self._send_remind(
+                        embed, mention_user_ids=mention_user_ids
+                    )
                     logger.info(
                         "Announced TodoTodo update via webhook: %s", todo_id
                     )
@@ -1248,11 +1542,20 @@ class TodoReminderScheduler:
                     continue
             if fetched:
                 new_todos.append(fetched)
+                for discord_id in resolve_assignment_mentions(
+                    event.get("users"),
+                    fetched.get("assigneeIds"),
+                    fetched.get("user_id"),
+                ):
+                    if discord_id not in new_todo_mentions:
+                        new_todo_mentions.append(discord_id)
 
         if new_todos:
             try:
                 embed = build_new_todo_embed(new_todos)
-                await self._send_remind(embed)
+                await self._send_remind(
+                    embed, mention_user_ids=new_todo_mentions
+                )
                 logger.info(
                     "Announced %s new TodoTodo item(s) via webhook",
                     len(new_todos),
@@ -1262,24 +1565,60 @@ class TodoReminderScheduler:
 
         return web.Response(status=200)
 
-    async def _send_remind(self, embed: discord.Embed) -> None:
+    async def _send_remind(
+        self,
+        embed: discord.Embed,
+        mention_user_ids: Iterable[int] = (),
+    ) -> None:
         """Post a silent (@silent equivalent) reminder to the configured channel.
 
-        The operations mention is included only when enabled via
-        ``/todo mention`` (stored in ``todo_settings``, off by default).
+        ``mention_user_ids`` are Discord user IDs of newly assigned members and
+        are always mentioned (when linked). The operations mention is included
+        only when enabled via ``/todo mention`` (stored in ``todo_settings``,
+        off by default).
         """
         mention = None
+        ops_role_id = None
+        ops_user_id = None
         try:
             if await self.database.mention_enabled():
                 mention = build_ops_mention(self.config)
+                if mention is not None:
+                    ops_role_id = self.config.operations_mention_role_id
+                    ops_user_id = self.config.operations_mention_user_id
         except psycopg.Error:
             logger.exception(
                 "Failed to load the mention toggle; sending without mention"
             )
-        allowed_mentions = (
-            discord.AllowedMentions.none()
-            if mention is None
-            else discord.AllowedMentions.all()
+        mention_ids: list[int] = []
+        for raw in mention_user_ids:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                continue
+            if raw <= 0 or raw > _DISCORD_USER_ID_MAX:
+                continue
+            if raw not in mention_ids:
+                mention_ids.append(raw)
+        content_parts = [f"<@{discord_id}>" for discord_id in mention_ids]
+        if mention is not None:
+            content_parts.append(mention)
+        content = " ".join(content_parts) or None
+        allowed_users = [discord.Object(id=discord_id) for discord_id in mention_ids]
+        if (
+            mention is not None
+            and ops_user_id is not None
+            and ops_user_id not in mention_ids
+        ):
+            allowed_users.append(discord.Object(id=ops_user_id))
+        allowed_roles = (
+            [discord.Object(id=ops_role_id)]
+            if mention is not None and ops_role_id is not None
+            else []
+        )
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            users=allowed_users,
+            roles=allowed_roles,
+            replied_user=False,
         )
         channel = await self.client.fetch_channel(
             self.config.todo_remind_channel_id
@@ -1291,7 +1630,7 @@ class TodoReminderScheduler:
             )
             return
         await channel.send(
-            content=mention,
+            content=content,
             embed=embed,
             silent=True,
             allowed_mentions=allowed_mentions,
