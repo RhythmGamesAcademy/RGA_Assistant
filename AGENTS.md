@@ -28,6 +28,11 @@ cogs, or service layers.
   never logged), `build_meeting_log_command` (`/meeting-log`), and
   `MeetingLogScheduler` (60s `tasks.loop` periodic runs for the configured
   auto source channels, posting to the configured auto post channel).
+- `github.py` — GitHub push notifications: `GitHubWebhookHandler`
+  (`POST /webhook/github`), HMAC-SHA256 `X-Hub-Signature-256` verification,
+  repo allowlist (`RGA_GITHUB_REPOS`), and push embed builder. Optional
+  `RGA_GITHUB_WEBHOOK_SECRET`; enabled when `RGA_GITHUB_NOTIFY_CHANNEL_ID`
+  and the shared webhook port are set. Only `push` is announced (`ping` → 200).
 - `embeds.py` — shared embed colors (`COLOR_*`), `truncate`, `error_embed`,
   `success_embed`. Every bot message/response is an embed; only the operations
   mention is plain `content`.
@@ -288,12 +293,22 @@ fail if run from another directory.
   events, verifies `X-Todo-Signature-256` (HMAC-SHA256 with
   `RGA_TODO_WEBHOOK_SECRET` when configured), deduplicates via `todo_seen_todos`
   (`TodoDatabase.claim_new_todos`), and announces with `build_new_todo_embed`.
-  Set `RGA_TODO_WEBHOOK_PORT` to enable the webhook receiver
+  Set the shared webhook port (`RGA_WEBHOOK_PORT`, legacy alias
+  `RGA_TODO_WEBHOOK_PORT`) to enable the webhook receiver
   (`RGA_TODO_WEBHOOK_SECRET` is optional; when unset, signature verification is skipped). The digest's last-sent date is in-memory; a restart after
   the send time can repost it once. Including 役員/管理者ロール mentions in these
   notifications is gated by `TodoDatabase.mention_enabled` /
   `set_mention_enabled` (stored in `todo_settings`, default off) toggled by
   `/todo mention` (same permission as decide; excluded users may not run it).
+- GitHub push notifications (`github.py`): enabled when
+  `RGA_GITHUB_NOTIFY_CHANNEL_ID` and the shared webhook port are set;
+  `POST /webhook/github` handles `push` events only (`ping` → 200 pong, other
+  events ignored). Verifies `X-Hub-Signature-256` with
+  `RGA_GITHUB_WEBHOOK_SECRET` when set (unset = signature check skipped with a
+  warning). `RGA_GITHUB_REPOS` is a case-insensitive `owner/repo` allowlist
+  (empty = accept every repo). Dedupes `X-GitHub-Delivery` in memory (500
+  entries); Discord send failures return 500 so GitHub retries. Embeds list up
+  to 8 commits, branch, actor, and compare link; mentions are disabled.
 - Meeting log (`/meeting-log`, Phase 6): enabled only when `RGA_GEMINI_API_KEY`
   is set; the command is added to the tree from a
   `build_meeting_log_command(config, database, gemini)` factory. Window is

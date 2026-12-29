@@ -231,6 +231,26 @@ def parse_channel_mappings(
     return tuple(mappings.items())
 
 
+def parse_github_repos(value: str) -> tuple[str, ...]:
+    """Parse ``owner/repo`` entries for GitHub push notifications.
+
+    Matching is case-insensitive, so entries are normalized to lower case and
+    deduplicated while preserving the configured order. An empty value means
+    every repository that delivers a webhook is accepted.
+    """
+    repos: dict[str, None] = {}
+    for item in value.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        parts = entry.split("/")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError("RGA_GITHUB_REPOS entries must be owner/repo pairs.")
+        normalized = f"{parts[0].strip()}/{parts[1].strip()}".lower()
+        repos[normalized] = None
+    return tuple(repos)
+
+
 @dataclass(frozen=True)
 class Config:
     discord_token: str
@@ -279,6 +299,9 @@ class Config:
     announce_channel_id: int | None = None
     activity_role_ids: tuple[int, ...] = ()
     activity_excluded_channel_ids: tuple[int, ...] = ()
+    github_notify_channel_id: int | None = None
+    github_webhook_secret: str | None = None
+    github_repos: tuple[str, ...] = ()
 
 
 def load_config() -> Config:
@@ -424,17 +447,44 @@ def load_config() -> Config:
         os.getenv("RGA_TODO_LIST_TOKEN"),
     )
     todo_webhook_secret = os.getenv("RGA_TODO_WEBHOOK_SECRET", "").strip() or None
-    todo_webhook_port_raw = os.getenv("RGA_TODO_WEBHOOK_PORT")
+    # Single shared receiver for TodoTodo and GitHub webhooks. RGA_WEBHOOK_PORT
+    # is the preferred name; RGA_TODO_WEBHOOK_PORT remains supported.
+    webhook_port_raw = os.getenv("RGA_WEBHOOK_PORT")
+    webhook_port_name = "RGA_WEBHOOK_PORT"
+    if not (webhook_port_raw and webhook_port_raw.strip()):
+        webhook_port_raw = os.getenv("RGA_TODO_WEBHOOK_PORT")
+        webhook_port_name = "RGA_TODO_WEBHOOK_PORT"
     todo_webhook_port = (
-        parse_positive_int(todo_webhook_port_raw, "RGA_TODO_WEBHOOK_PORT")
-        if todo_webhook_port_raw and todo_webhook_port_raw.strip()
+        parse_positive_int(webhook_port_raw, webhook_port_name)
+        if webhook_port_raw and webhook_port_raw.strip()
         else None
     )
     # Secret is optional; if not set, webhook runs without HMAC signature verification
     # Port is required if secret is configured
     if todo_webhook_port is None and todo_webhook_secret is not None:
         raise ValueError(
-            "RGA_TODO_WEBHOOK_PORT must be set if RGA_TODO_WEBHOOK_SECRET is configured."
+            "RGA_WEBHOOK_PORT (or RGA_TODO_WEBHOOK_PORT) must be set if "
+            "RGA_TODO_WEBHOOK_SECRET is configured."
+        )
+    github_notify_channel_id = parse_optional_id(
+        os.getenv("RGA_GITHUB_NOTIFY_CHANNEL_ID", ""),
+        "RGA_GITHUB_NOTIFY_CHANNEL_ID",
+    )
+    github_webhook_secret = (
+        os.getenv("RGA_GITHUB_WEBHOOK_SECRET", "").strip() or None
+    )
+    github_repos = parse_github_repos(os.getenv("RGA_GITHUB_REPOS", ""))
+    if github_notify_channel_id is not None and todo_webhook_port is None:
+        raise ValueError(
+            "RGA_WEBHOOK_PORT (or RGA_TODO_WEBHOOK_PORT) must be set when "
+            "RGA_GITHUB_NOTIFY_CHANNEL_ID is configured."
+        )
+    if github_notify_channel_id is None and (
+        github_webhook_secret is not None or github_repos
+    ):
+        raise ValueError(
+            "RGA_GITHUB_NOTIFY_CHANNEL_ID is required when GitHub webhook "
+            "settings are configured."
         )
     todo_role_ids = parse_discord_ids(
         os.getenv("RGA_TODO_ROLE_IDS", ""),
@@ -562,4 +612,7 @@ def load_config() -> Config:
         announce_channel_id=announce_channel_id,
         activity_role_ids=activity_role_ids,
         activity_excluded_channel_ids=activity_excluded_channel_ids,
+        github_notify_channel_id=github_notify_channel_id,
+        github_webhook_secret=github_webhook_secret,
+        github_repos=github_repos,
     )

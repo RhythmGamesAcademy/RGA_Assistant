@@ -42,7 +42,8 @@ Botを再起動してください。
 
 - `.env`: `DISCORD_TOKEN` / `RGA_DATABASE_URL` / `RGA_TEST_DATABASE_URL` /
   `RGA_JEV_API_KEY` / `RGA_TODO_BASE_URL` / `RGA_TODO_LIST_TOKEN` /
-  `RGA_TODO_WEBHOOK_SECRET` / `RGA_GEMINI_API_KEY` / `RGA_ANALYTICS_DATABASE_URL`
+  `RGA_TODO_WEBHOOK_SECRET` / `RGA_GITHUB_WEBHOOK_SECRET` / `RGA_GEMINI_API_KEY` /
+  `RGA_ANALYTICS_DATABASE_URL`
 - `.setting`: 上記以外のすべて
 
 どちらかのファイルが無くても起動できます（無い設定は省略値のみで動作し、必須項目
@@ -82,7 +83,8 @@ Botを再起動してください。
 | `RGA_TODO_BASE_URL` | △ | 空 | トドTODOのAPIのBase URL。`RGA_TODO_LIST_TOKEN` と**両方**設定すると連携が有効になります。秘密情報を含むため `.env` に記載します。 |
 | `RGA_TODO_LIST_TOKEN` | △ | 空 | トドTODOのリストトークン（認可に使用）。ソース・ログ・チャットに出力しないこと。 |
 | `RGA_TODO_WEBHOOK_SECRET` | △ | 空 | トドTODO Webhook の署名検証用共有シークレット。未設定の場合は署名検証を行わずに受信します（`RGA_TODO_WEBHOOK_PORT` のみで有効化可能）。 |
-| `RGA_TODO_WEBHOOK_PORT` | △ | 空 | トドTODO Webhook を受信するローカルポート（例: `8080`）。設定するとWebhook受信が有効になります。 |
+| `RGA_WEBHOOK_PORT` | △ | 空 | Webhookを受信するローカルポート（TodoTodo・GitHub共用、例: `8080`）。設定するとWebhook受信が有効になります。旧名 `RGA_TODO_WEBHOOK_PORT` も引き続き利用できます（両方あれば `RGA_WEBHOOK_PORT` を優先）。 |
+| `RGA_TODO_WEBHOOK_PORT` | △ | 空 | 旧設定名。`RGA_WEBHOOK_PORT` と同じ意味です。 |
 | `RGA_TODO_ROLE_IDS` | | 空 | `/todo decide` を実行できるロールID（カンマ区切り）。空の場合は管理者のみ。設定している場合はロール保持者の過半数（繰り上げ）の同意でTODOが決着します。 |
 | `RGA_TODO_EXCLUDED_USER_IDS` | | 空 | `/todo decide` を実行できないユーザーID（カンマ区切り）。しきい値の分母からも除外されます。 |
 | `RGA_TODO_DECIDE_CHANNELS` | | 空 | `/todo decide` を実行できる決着用チャンネルの設定。`カテゴリID:チャンネルID` をカンマ区切りで指定します（例: `111:222,333:444`）。未設定の場合 `/todo decide` はどこでも実行できません。 |
@@ -100,6 +102,9 @@ Botを再起動してください。
 | `RGA_ANNOUNCE_CHANNEL_ID` | | 空 | 告知（お知らせ）を投稿するチャンネルID。告知の記録とリアクション分析の対象になります。未設定の場合は告知の記録と `/activity announcements` が無効になります。 |
 | `RGA_ACTIVITY_ROLE_IDS` | | 空 | `/activity` を実行できるロールID（カンマ区切り）。空の場合は管理者のみ。 |
 | `RGA_ACTIVITY_EXCLUDED_CHANNEL_IDS` | | 空 | 活動量の集計対象外にするチャンネルID（カンマ区切り）。スレッドは親チャンネルの指定にも従います。告知チャンネル本体の告知記録・リアクションには適用しません。 |
+| `RGA_GITHUB_NOTIFY_CHANNEL_ID` | △ | 空 | GitHubのpush通知を送るDiscordチャンネルID。設定するとGitHub Webhookの受信と通知が有効になります（`RGA_WEBHOOK_PORT` も必要）。 |
+| `RGA_GITHUB_WEBHOOK_SECRET` | △ | 空 | GitHub Webhookの署名検証用シークレット（`X-Hub-Signature-256`）。秘密情報なので `.env` に記載します。未設定の場合は署名検証を行わずに受信します。 |
+| `RGA_GITHUB_REPOS` | | 空 | 通知対象のリポジトリ（`owner/repo` をカンマ区切り、例: `RhythmGamesAcademy/RGA_Assistant,other/repo`）。大文字・小文字は区別しません。空の場合はWebhookを受信したすべてのリポジトリを通知します。 |
 
 旧設定 `RGA_TICKET_CATEGORY_ID`（単一カテゴリ）と `RGA_REMINDER_DAYS` も
 引き続き利用できます。
@@ -245,7 +250,9 @@ python -m tools.retry --list     # 失敗状態を一覧表示
 | `/rga failures` | 送信に失敗したチケットリマインダーを一覧表示します。 | `RGA_LECTURE_ROLE_IDS` のロール保持者または管理者 |
 | `/rga retry` | 失敗した送信を再試行対象に戻します。 | 同上 |
 | `/todo decide` | チケットのTODOを決着させます（承認／却下を選択）。決着するチケットをパラメータで指定し、`RGA_TODO_DECIDE_CHANNELS` で設定したカテゴリ別の決着用チャンネルからのみ実行できます。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
-| `/todo mention` | TODO関連の通知（期限リマインド・新規TODO通知）に運営メンションを付けるかを切り替えます。既定はオフです。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo link` | TodoユーザーとDiscordユーザーを紐付けます。`todo_user` にTodoユーザーの名前またはIDを指定し、`discord_user` を省略した場合は実行者を紐付けます。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo unlink` | TodoユーザーとDiscordユーザーの紐付けを解除します。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
+| `/todo mention` | TODO関連の通知（期限リマインド・新規TODO通知・更新通知）に運営メンションを付けるかを切り替えます。既定はオフです。 | `RGA_TODO_ROLE_IDS` のロール保持者または管理者 |
 
 `RGA_LECTURE_ROLE_IDS` が空の場合、`create` / `edit` / `cancel` は管理者のみ
 実行できます。
@@ -306,23 +313,80 @@ TODO操作の履歴にはBotが操作者として記録されます。
     新しい判断として上書きされ、変更内容がメモに追記されます。
     決着済みのTODOへの判断はメモ追記のみ行われます。
 - `doing`（判断中）はBotが操作しません。モデレータがトドTODO側で手動運用します。
+- **担当者の紐付け**: トドTODOの管理画面でメンバーごとにDiscordユーザーIDを設定するか、
+  `/todo link <Todoユーザー> [Discordユーザー]` で紐付けます。解除は管理画面でIDを空にするか、
+  `/todo unlink <Todoユーザー>` を実行します（紐付けはTodo側の `users.discord_user_id` に保存されます）。
+- **担当者へのメンション**: トドTODOでTODOの担当者が割り当てられると、新たに追加された
+  担当者のうちDiscordユーザーIDが紐付いている人へ、`RGA_TODO_REMIND_CHANNEL_ID` の
+  チャンネル投稿内でメンションします（DMではありません）。`todo.updated` Webhook の
+  差分（`addedAssigneeIds`）を使うため、以前から担当している人には再通知しません。
+  TODO作成時に担当者が設定されている場合も対象です。操作者自身のDiscordアカウントと
+  Discord未紐付けの担当者は除外します。このメンションは `/todo mention` の運営メンション設定とは
+  独立して動作します。
 - **期限リマインド**: `RGA_TODO_REMIND_CHANNEL_ID` を設定すると、毎日
   `RGA_TODO_REMIND_TIME`（JST・既定19:00）に、期限の1日前の未決着TODOと
   期限切れの未決着TODOをまとめて1件通知します。通知は `@silent` 相当
   （通知音なし）で、`RGA_OPERATIONS_MENTION_ROLE_ID` / `RGA_OPERATIONS_MENTION_USER_ID`
   のメンション設定に従います。対象はトドTODO側の `deadline` が設定された
-  未決着TODOです。決着（done）したTODOは対象外になります。
+  未決着TODOです。各TODOには期限・担当者・状態を表示します（担当者が未設定の
+  場合は「なし」、リストに居ない担当者IDは「不明なメンバー」と表示します）。
+  決着（done）したTODOは対象外になります。
   メンションの有無は `/todo mention`（オン／オフ）で切り替えられます
   （既定はオフ。設定は PostgreSQL に保存され、再起動でも維持されます）。
-- **新規TODOの通知**: トドTODO側で `todo.created` Webhook を受信したとき、
-  同じチャンネルに新規TODOを通知します（`@silent` 相当）。受信には
-  `RGA_TODO_WEBHOOK_SECRET` と `RGA_TODO_WEBHOOK_PORT` の設定が必要です
+- **新規TODOの通知・更新通知**: トドTODO側で `todo.created` Webhook を受信したとき、
+  同じチャンネルに新規TODOを通知します（`@silent` 相当）。`todo.updated` Webhook を
+  受信したときは、変更内容（担当者・タイトル・状態・優先度・期限）を更新通知として投稿します。
+  受信には `RGA_WEBHOOK_PORT` と `RGA_TODO_WEBHOOK_SECRET` の設定が必要です
   （`POST /webhook/todotodo`、`X-Todo-Signature-256` で署名検証）。
   検知済みのTODOは PostgreSQL に記録されるため、再配達でも重複通知しません。
+  Bot自身（`RGA Assistant`）による更新は通知・メンションの対象外です。
 
 トドTODOのAPIトークンは秘密情報のため `.env` で管理し、ソース・ログ・チャットには
 出力しません。Botはリスト削除・メンバー削除・TODO削除など、危険なエンドポイントを
 呼び出しません。
+
+## GitHubプッシュ通知
+
+GitHubリポジトリへコミットがpushされたときに、DiscordチャンネルへEmbedで通知します。
+GitHubのWebhook（`push` イベント）を `POST /webhook/github` で受信する方式です。
+
+### 設定
+
+1. `.setting` に通知先チャンネルと受信ポートを設定します（`.env` に書いても構いません）。
+
+   ```sh
+   RGA_GITHUB_NOTIFY_CHANNEL_ID=<通知先チャンネルID>
+   RGA_WEBHOOK_PORT=8080   # 旧名 RGA_TODO_WEBHOOK_PORT も利用可
+   ```
+
+2. 通知対象を絞る場合は `.setting` の `RGA_GITHUB_REPOS` に `owner/repo` をカンマ区切りで
+   指定します。空なら受信した全リポジトリを通知します。
+3. `.env` に `RGA_GITHUB_WEBHOOK_SECRET` を設定します（推奨）。GitHubのWebhook設定画面の
+   Secretと同じ値を指定してください。
+4. GitHubの各リポジトリで **Settings > Webhooks > Add webhook** を開き、次を設定します。
+   - Payload URL: `https://<Cloudflareトンネルのホスト>/webhook/github`
+   - Content type: `application/json`
+   - Secret: `RGA_GITHUB_WEBHOOK_SECRET` と同じ値
+   - Which events would you like to trigger this webhook?: **Just the push event**
+5. Botを再起動し、GitHubのWebhook設定画面で配信が成功（200）になることを確認します。
+
+トンネルURLは `rga-tunnel` の再起動ごとに変わります。URLが変わった場合は各リポジトリの
+Payload URLも更新してください（TodoTodoの `/webhook/todotodo` と同じホストを使います）。
+
+### 動作
+
+- `push` イベントのみ通知します。Webhook登録時の `ping` には `200 pong` を返し、通知しません。
+  それ以外のイベントは `200` で無視します。
+- 通知対象は `RGA_GITHUB_REPOS` に一致するリポジトリ（空ならすべて）の全ブランチ・タグです。
+- Embedにはリポジトリ名、ブランチ、実行者、コミット一覧（最大8件、残りは「…他N件」）、
+  GitHubへのリンク（compare URL）を表示します。ブランチ削除・新規ブランチ・force pushも
+  区別して表示します。メンションは無効（`allowed_mentions=none`）です。
+- 署名検証は `X-Hub-Signature-256`（HMAC-SHA256）で行います。未設定の場合は署名検証を行わず
+  受信するため、公開トンネルを使う場合は必ず設定してください。
+- 同じ `X-GitHub-Delivery` の再配信はメモリ上で重複排除します（プロセス再起動でクリア）。
+- Discordへの送信に失敗した場合は `500` を返し、GitHubからの再配信で再試行されます。
+  送信に成功した配信は `200` を返します。
+- 設定不備（通知先未設定・受信ポート未設定・リポジトリ指定の形式誤り）は起動時エラーになります。
 
 ## 議事録作成
 

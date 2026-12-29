@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import discord
 
 from config import parse_todo_endpoint_settings
 from todotodo import (
@@ -15,6 +16,8 @@ from todotodo import (
     JST,
     TODO_MAX_MEMO_LENGTH,
     TODO_MAX_TITLE_LENGTH,
+    TodoCommands,
+    TodoReminderScheduler,
     TodoTodoClient,
     TodoTodoError,
     build_decide_memo,
@@ -27,7 +30,10 @@ from todotodo import (
     count_todo_holders,
     decide_threshold,
     find_decide_channel,
+    find_todo_user,
     has_todo_permission,
+    parse_discord_user_id,
+    resolve_assignment_mentions,
 )
 
 
@@ -188,6 +194,26 @@ class DeadlineReminderTests(unittest.TestCase):
         self.assertIn("期限前日", text)
         self.assertIn("2026/10/29 18:00", text)
         self.assertIn("https://discord.com/channels/20/10", text)
+        self.assertIn("担当者: なし", text)
+
+    def test_remind_embed_shows_assignee_names(self) -> None:
+        payload = self._payload(assigneeIds=["u1", "u2"])
+        payload["users"] = [
+            {"id": "u1", "name": "運営A"},
+            {"id": "u2", "name": "運営B"},
+        ]
+        items = collect_deadline_reminders(payload, self.NOW)
+        self.assertEqual(items[0]["assignees"], ["運営A", "運営B"])
+        embed = build_todo_remind_embed(items)
+        self.assertIn("担当者: 運営A, 運営B", embed.fields[0].value)
+
+    def test_remind_embed_shows_unknown_and_deduplicates_assignees(self) -> None:
+        payload = self._payload(assigneeIds=["ghost", "u1", "ghost"])
+        payload["users"] = {"u1": {"name": "運営A"}}
+        items = collect_deadline_reminders(payload, self.NOW)
+        self.assertEqual(items[0]["assignees"], ["不明なメンバー", "運営A"])
+        embed = build_todo_remind_embed(items)
+        self.assertIn("担当者: 不明なメンバー, 運営A", embed.fields[0].value)
 
     def test_remind_embed_is_empty_without_items(self) -> None:
         self.assertEqual(len(build_todo_remind_embed([]).fields), 0)
@@ -549,6 +575,560 @@ class TestTodoWebhookHandler(unittest.IsolatedAsyncioTestCase):
         resp = await scheduler._handle_todo_webhook(request)
         self.assertEqual(resp.status, 200)
         scheduler._send_remind.assert_not_awaited()
+
+    async def test_processes_flat_todo_created_payload(self) -> None:
+        scheduler, _, database = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "occurredAt": "2026-12-20T00:00:00.000Z",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "New flat todo",
+                    "description": "from Todo webhook",
+                    "status": "todo",
+                    "priority": "medium",
+                    "due": None,
+                    "tags": [],
+                    "assigneeIds": [],
+                    "approvalStatus": None,
+                    "createdBy": "user-1",
+                },
+                "actorUserId": "user-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_awaited_once_with(["t1"])
+        scheduler._send_remind.assert_awaited_once()
+        embed = scheduler._send_remind.await_args.args[0]
+        self.assertEqual(embed.fields[0].name, "New flat todo")
+        self.assertEqual(embed.fields[0].value, "from Todo webhook")
+
+    async def test_skips_flat_bot_created_todo(self) -> None:
+        scheduler, _, database = self._make_scheduler(
+            secret=None, assistant_user_id="bot-1"
+        )
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "New", "createdBy": "bot-1"},
+                "actorUserId": "bot-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_awaited_once_with(["t1"])
+        scheduler._send_remind.assert_not_awaited()
+
+    async def test_processes_flat_todo_updated_payload(self) -> None:
+        scheduler, _, database = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "occurredAt": "2026-12-21T00:00:00.000Z",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "After title",
+                    "description": "updated",
+                    "status": "doing",
+                    "priority": "high",
+                    "deadline": "2026-12-22T14:59:59.000Z",
+                },
+                "changes": [
+                    {"field": "title", "before": "Before", "after": "After title"},
+                    {"field": "status", "before": "todo", "after": "doing"},
+                    {"field": "priority", "before": "low", "after": "high"},
+                    {
+                        "field": "deadline",
+                        "before": None,
+                        "after": "2026-12-22T14:59:59.000Z",
+                    },
+                ],
+                "actorUserId": "user-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_not_awaited()
+        scheduler._send_remind.assert_awaited_once()
+        embed = scheduler._send_remind.await_args.args[0]
+        self.assertEqual(embed.title, "トドTODO 更新")
+        self.assertEqual(embed.fields[0].name, "After title")
+        value = embed.fields[0].value
+        self.assertIn("タイトル: Before → After title", value)
+        self.assertIn("状態: 未着手 → 進行中", value)
+        self.assertIn("優先度: 低 → 高", value)
+        self.assertIn("期限: なし → 2026/12/22 23:59", value)
+
+    async def test_skips_bot_updated_todo(self) -> None:
+        scheduler, _, database = self._make_scheduler(
+            secret=None, assistant_user_id="bot-1"
+        )
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "After"},
+                "changes": [
+                    {"field": "title", "before": "Before", "after": "After"}
+                ],
+                "actorUserId": "bot-1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        database.claim_new_todos.assert_not_awaited()
+        scheduler._send_remind.assert_not_awaited()
+
+    async def test_updated_mentions_only_newly_added_assignees(self) -> None:
+        scheduler, _, _ = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "After"},
+                "changes": [
+                    {"field": "assignee", "before": "あき", "after": "あき、はる"}
+                ],
+                "addedAssigneeIds": ["u2"],
+                "users": [
+                    {
+                        "id": "u1",
+                        "name": "あき",
+                        "discordUserId": "111111111111111111",
+                    },
+                    {
+                        "id": "u2",
+                        "name": "はる",
+                        "discordUserId": "222222222222222222",
+                    },
+                ],
+                "actorUserId": "u1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        scheduler._send_remind.assert_awaited_once()
+        self.assertEqual(
+            scheduler._send_remind.await_args.kwargs["mention_user_ids"],
+            [222222222222222222],
+        )
+        self.assertEqual(
+            scheduler._send_remind.await_args.args[0].title, "トドTODO 更新"
+        )
+
+    async def test_updated_without_added_assignees_mentions_nobody(self) -> None:
+        scheduler, _, _ = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.updated",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {"id": "t1", "title": "After"},
+                "changes": [
+                    {"field": "title", "before": "Before", "after": "After"}
+                ],
+                "addedAssigneeIds": [],
+                "users": [
+                    {
+                        "id": "u1",
+                        "name": "あき",
+                        "discordUserId": "111111111111111111",
+                    }
+                ],
+                "actorUserId": "u2",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        scheduler._send_remind.assert_awaited_once()
+        self.assertEqual(
+            scheduler._send_remind.await_args.kwargs["mention_user_ids"], []
+        )
+
+    async def test_created_mentions_assigned_members_except_actor(self) -> None:
+        scheduler, _, _ = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "New",
+                    "createdBy": "u1",
+                    "assigneeIds": ["u1", "u2", "u3"],
+                },
+                "users": [
+                    {
+                        "id": "u1",
+                        "name": "あき",
+                        "discordUserId": "111111111111111111",
+                    },
+                    {
+                        "id": "u2",
+                        "name": "はる",
+                        "discordUserId": "222222222222222222",
+                    },
+                    {"id": "u3", "name": "未紐付け", "discordUserId": None},
+                ],
+                "actorUserId": "u1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        scheduler._send_remind.assert_awaited_once()
+        self.assertEqual(
+            scheduler._send_remind.await_args.kwargs["mention_user_ids"],
+            [222222222222222222],
+        )
+
+
+class TodoAssignmentMentionTests(unittest.TestCase):
+    USERS = [
+        {"id": "u1", "name": "あき", "discordUserId": "111111111111111111"},
+        {"id": "u2", "name": "はる", "discordUserId": "222222222222222222"},
+        {"id": "u3", "name": "未設定", "discordUserId": None},
+        {"id": "u4", "name": "不正", "discordUserId": "abc"},
+    ]
+
+    def test_parse_discord_user_id_accepts_snowflakes(self) -> None:
+        self.assertEqual(
+            parse_discord_user_id(" 123456789012345678 "),
+            123456789012345678,
+        )
+        self.assertEqual(
+            parse_discord_user_id("9223372036854775807"),
+            9223372036854775807,
+        )
+
+    def test_parse_discord_user_id_rejects_invalid_values(self) -> None:
+        for value in (
+            None,
+            "",
+            True,
+            123,
+            "1234567890123456",
+            "12345678901234567890",
+            "9223372036854775808",
+            "12345678901234567x",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_discord_user_id(value))
+
+    def test_resolves_linked_assignees_and_skips_unlinked(self) -> None:
+        self.assertEqual(
+            resolve_assignment_mentions(self.USERS, ["u1", "u2", "u3", "u4"]),
+            [111111111111111111, 222222222222222222],
+        )
+
+    def test_skips_actor_and_duplicates(self) -> None:
+        self.assertEqual(
+            resolve_assignment_mentions(
+                self.USERS, ["u1", "u2", "u2"], actor_user_id="u1"
+            ),
+            [222222222222222222],
+        )
+        self.assertEqual(
+            resolve_assignment_mentions(
+                self.USERS, ["u1"], actor_user_id="u2"
+            ),
+            [111111111111111111],
+        )
+
+    def test_accepts_assigned_members_only_when_explicit(self) -> None:
+        self.assertEqual(resolve_assignment_mentions(self.USERS, None), [])
+        self.assertEqual(resolve_assignment_mentions(None, ["u1"]), [])
+
+    def test_find_todo_user_prefers_id_then_exact_name(self) -> None:
+        users = [
+            {"id": "u1", "name": "あき"},
+            {"id": "u2", "name": "u1"},
+        ]
+        self.assertEqual(find_todo_user(users, "u1")["name"], "あき")
+        self.assertEqual(find_todo_user(users, "u2")["id"], "u2")
+        self.assertIsNone(find_todo_user(users, "あ"))
+        self.assertIsNone(find_todo_user(users, " "))
+
+
+class TodoTodoClientMemberTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_users_returns_members_and_caches_for_autocomplete(self) -> None:
+        client, session = make_client(
+            [
+                FakeResponse(
+                    200,
+                    {
+                        "users": [
+                            {"id": "u1", "name": "あき", "discordUserId": None},
+                            {"id": "u2", "name": "はる"},
+                        ]
+                    },
+                )
+            ]
+        )
+        users = await client.list_users(use_cache=True)
+        self.assertEqual([user["id"] for user in users], ["u1", "u2"])
+        self.assertEqual(await client.list_users(use_cache=True), users)
+        self.assertEqual(len(session.requests), 1)
+        self.assertTrue(
+            session.requests[0]["url"].endswith("/api/lists/list-token")
+        )
+
+    async def test_list_users_without_cache_refetches(self) -> None:
+        client, session = make_client(
+            [
+                FakeResponse(200, {"users": [{"id": "u1", "name": "あき"}]}),
+                FakeResponse(
+                    200, {"users": [{"id": "u1", "name": "あき", "x": 1}]}
+                ),
+            ]
+        )
+        await client.list_users(use_cache=True)
+        await client.list_users()
+        self.assertEqual(len(session.requests), 2)
+
+    async def test_set_user_discord_id_patches_member(self) -> None:
+        client, session = make_client(
+            [FakeResponse(200, {"userId": "u1", "name": "あき"})]
+        )
+        client.assistant_user_id = "bot-1"
+        await client.set_user_discord_id("u1", "123456789012345678")
+        request = session.requests[0]
+        self.assertEqual(request["method"], "PATCH")
+        self.assertTrue(
+            request["url"].endswith("/api/lists/list-token/users/u1")
+        )
+        self.assertEqual(
+            request["json"],
+            {
+                "discordUserId": "123456789012345678",
+                "userId": "bot-1",
+            },
+        )
+
+    async def test_set_user_discord_id_can_clear_and_escapes_id(self) -> None:
+        client, session = make_client(
+            [FakeResponse(200, {"userId": "a/b", "name": "あき"})]
+        )
+        await client.set_user_discord_id("a/b", None)
+        request = session.requests[0]
+        self.assertTrue(
+            request["url"].endswith("/api/lists/list-token/users/a%2Fb")
+        )
+        self.assertEqual(request["json"], {"discordUserId": None})
+
+    async def test_set_user_discord_id_invalidates_user_cache(self) -> None:
+        client, session = make_client(
+            [
+                FakeResponse(200, {"users": [{"id": "u1", "name": "あき"}]}),
+                FakeResponse(
+                    200,
+                    {"userId": "u1", "name": "あき", "discordUserId": "1" * 18},
+                ),
+                FakeResponse(
+                    200,
+                    {
+                        "users": [
+                            {
+                                "id": "u1",
+                                "name": "あき",
+                                "discordUserId": "1" * 18,
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        await client.list_users(use_cache=True)
+        await client.set_user_discord_id("u1", "1" * 18)
+        users = await client.list_users(use_cache=True)
+        self.assertEqual(users[0]["discordUserId"], "1" * 18)
+        self.assertEqual(len(session.requests), 3)
+
+
+class TodoCommandsLinkTests(unittest.IsolatedAsyncioTestCase):
+    def _make_commands(self, users=None, permission=True):
+        config = MagicMock()
+        client = MagicMock()
+        client.list_users = AsyncMock(
+            return_value=users
+            if users is not None
+            else [
+                {"id": "u1", "name": "あき", "discordUserId": None},
+                {"id": "u2", "name": "はる", "discordUserId": None},
+            ]
+        )
+        client.set_user_discord_id = AsyncMock(
+            return_value={"userId": "u1", "name": "あき"}
+        )
+        commands = TodoCommands(config, MagicMock(), client)
+        commands._ensure_permission = AsyncMock(return_value=permission)
+        interaction = MagicMock()
+        interaction.user = MagicMock()
+        interaction.user.id = 55555
+        interaction.response.send_message = AsyncMock()
+        return commands, client, interaction
+
+    async def test_link_defaults_to_invoking_user(self) -> None:
+        commands, client, interaction = self._make_commands()
+        await TodoCommands.link.callback(commands, interaction, "あき")
+        client.list_users.assert_awaited_once_with()
+        client.set_user_discord_id.assert_awaited_once_with("u1", "55555")
+        send_kwargs = interaction.response.send_message.await_args.kwargs
+        self.assertTrue(send_kwargs["ephemeral"])
+        embed = send_kwargs["embed"]
+        self.assertIn("紐付けました", embed.title or "")
+        self.assertIn("<@55555>", embed.description or "")
+        self.assertIsInstance(
+            send_kwargs["allowed_mentions"], discord.AllowedMentions
+        )
+        self.assertFalse(send_kwargs["allowed_mentions"].users)
+
+    async def test_link_accepts_explicit_discord_user_by_id(self) -> None:
+        commands, client, interaction = self._make_commands()
+        target = MagicMock()
+        target.id = 987654321098765432
+        await TodoCommands.link.callback(commands, interaction, "u2", target)
+        client.set_user_discord_id.assert_awaited_once_with(
+            "u2", "987654321098765432"
+        )
+        embed = interaction.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("はる", embed.description or "")
+
+    async def test_link_rejects_unknown_todo_user(self) -> None:
+        commands, client, interaction = self._make_commands()
+        await TodoCommands.link.callback(commands, interaction, "存在しない")
+        client.set_user_discord_id.assert_not_awaited()
+        embed = interaction.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("見つかりません", embed.description or "")
+
+    async def test_link_reports_api_failure(self) -> None:
+        commands, client, interaction = self._make_commands()
+        client.set_user_discord_id = AsyncMock(
+            side_effect=TodoTodoError("boom")
+        )
+        await TodoCommands.link.callback(commands, interaction, "あき")
+        embed = interaction.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("失敗しました", embed.description or "")
+
+    async def test_link_requires_permission_before_calling_api(self) -> None:
+        commands, client, interaction = self._make_commands(permission=False)
+        await TodoCommands.link.callback(commands, interaction, "あき")
+        client.list_users.assert_not_awaited()
+        client.set_user_discord_id.assert_not_awaited()
+
+    async def test_link_reports_disabled_integration(self) -> None:
+        commands, _, interaction = self._make_commands()
+        commands.client = None
+        await TodoCommands.link.callback(commands, interaction, "あき")
+        embed = interaction.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("有効になっていません", embed.description or "")
+
+    async def test_unlink_clears_discord_link(self) -> None:
+        commands, client, interaction = self._make_commands()
+        await TodoCommands.unlink.callback(commands, interaction, "はる")
+        client.set_user_discord_id.assert_awaited_once_with("u2", None)
+        embed = interaction.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("解除しました", embed.title or "")
+        self.assertIn("はる", embed.description or "")
+
+    async def test_autocomplete_filters_users_by_name(self) -> None:
+        commands, client, interaction = self._make_commands()
+        choices = await commands._link_todo_user_autocomplete(interaction, "は")
+        self.assertEqual(
+            [(choice.name, choice.value) for choice in choices],
+            [("はる", "u2")],
+        )
+        client.list_users.assert_awaited_once_with(use_cache=True)
+
+    async def test_autocomplete_returns_empty_on_api_failure(self) -> None:
+        commands, client, interaction = self._make_commands()
+        client.list_users = AsyncMock(side_effect=TodoTodoError("boom"))
+        self.assertEqual(
+            await commands._link_todo_user_autocomplete(interaction, ""), []
+        )
+
+
+class TodoSendRemindMentionTests(unittest.IsolatedAsyncioTestCase):
+    def _make_scheduler(self, mention_enabled=False, ops_role_id=None):
+        config = MagicMock()
+        config.todo_remind_channel_id = 123
+        config.operations_mention_role_id = ops_role_id
+        config.operations_mention_user_id = None
+        todotodo = MagicMock()
+        database = MagicMock()
+        database.mention_enabled = AsyncMock(return_value=mention_enabled)
+        client = MagicMock()
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.send = AsyncMock()
+        client.fetch_channel = AsyncMock(return_value=channel)
+        scheduler = TodoReminderScheduler(client, todotodo, config, database)
+        return scheduler, channel
+
+    async def test_sends_new_assignee_mentions_without_ops_toggle(self) -> None:
+        scheduler, channel = self._make_scheduler()
+        embed = discord.Embed(title="テスト")
+        await scheduler._send_remind(
+            embed, mention_user_ids=[222222222222222222]
+        )
+        kwargs = channel.send.await_args.kwargs
+        self.assertEqual(kwargs["content"], "<@222222222222222222>")
+        self.assertIs(kwargs["embed"], embed)
+        self.assertTrue(kwargs["silent"])
+        allowed = kwargs["allowed_mentions"]
+        self.assertEqual([obj.id for obj in allowed.users], [222222222222222222])
+        self.assertEqual(allowed.roles, [])
+        self.assertFalse(allowed.everyone)
+
+    async def test_combines_assignee_mention_with_ops_role(self) -> None:
+        scheduler, channel = self._make_scheduler(
+            mention_enabled=True, ops_role_id=777
+        )
+        await scheduler._send_remind(
+            discord.Embed(title="テスト"),
+            mention_user_ids=[222222222222222222, 222222222222222222],
+        )
+        kwargs = channel.send.await_args.kwargs
+        self.assertEqual(
+            kwargs["content"], "<@222222222222222222> <@&777>"
+        )
+        allowed = kwargs["allowed_mentions"]
+        self.assertEqual([obj.id for obj in allowed.users], [222222222222222222])
+        self.assertEqual([obj.id for obj in allowed.roles], [777])
+        self.assertFalse(allowed.everyone)
+
+    async def test_without_mentions_sends_only_embed(self) -> None:
+        scheduler, channel = self._make_scheduler()
+        await scheduler._send_remind(discord.Embed(title="テスト"))
+        kwargs = channel.send.await_args.kwargs
+        self.assertIsNone(kwargs["content"])
+        allowed = kwargs["allowed_mentions"]
+        self.assertEqual(allowed.users, [])
+        self.assertEqual(allowed.roles, [])
+        self.assertFalse(allowed.everyone)
 
 
 if __name__ == "__main__":
