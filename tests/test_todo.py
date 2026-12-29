@@ -767,7 +767,9 @@ class TestTodoWebhookHandler(unittest.IsolatedAsyncioTestCase):
             scheduler._send_remind.await_args.kwargs["mention_user_ids"], []
         )
 
-    async def test_created_mentions_assigned_members_except_actor(self) -> None:
+    async def test_created_mentions_all_linked_assignees_including_actor(
+        self,
+    ) -> None:
         scheduler, _, _ = self._make_scheduler(secret=None)
         body = json.dumps(
             {
@@ -803,7 +805,40 @@ class TestTodoWebhookHandler(unittest.IsolatedAsyncioTestCase):
         scheduler._send_remind.assert_awaited_once()
         self.assertEqual(
             scheduler._send_remind.await_args.kwargs["mention_user_ids"],
-            [222222222222222222],
+            [111111111111111111, 222222222222222222],
+        )
+
+    async def test_created_mentions_creator_assigned_to_self(self) -> None:
+        scheduler, _, _ = self._make_scheduler(secret=None)
+        body = json.dumps(
+            {
+                "event": "todo.created",
+                "list": {"id": "list-1", "title": "Test"},
+                "todo": {
+                    "id": "t1",
+                    "title": "自分担当",
+                    "createdBy": "u1",
+                    "assigneeIds": ["u1"],
+                },
+                "users": [
+                    {
+                        "id": "u1",
+                        "name": "あき",
+                        "discordUserId": "111111111111111111",
+                    }
+                ],
+                "actorUserId": "u1",
+            }
+        ).encode()
+        request = MagicMock()
+        request.read = AsyncMock(return_value=body)
+        request.headers = {}
+        resp = await scheduler._handle_todo_webhook(request)
+        self.assertEqual(resp.status, 200)
+        scheduler._send_remind.assert_awaited_once()
+        self.assertEqual(
+            scheduler._send_remind.await_args.kwargs["mention_user_ids"],
+            [111111111111111111],
         )
 
 

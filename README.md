@@ -320,8 +320,9 @@ TODO操作の履歴にはBotが操作者として記録されます。
   担当者のうちDiscordユーザーIDが紐付いている人へ、`RGA_TODO_REMIND_CHANNEL_ID` の
   チャンネル投稿内でメンションします（DMではありません）。`todo.updated` Webhook の
   差分（`addedAssigneeIds`）を使うため、以前から担当している人には再通知しません。
-  TODO作成時に担当者が設定されている場合も対象です。操作者自身のDiscordアカウントと
-  Discord未紐付けの担当者は除外します。このメンションは `/todo mention` の運営メンション設定とは
+  TODO作成時に担当者が設定されている場合は、作成者自身も含め、紐付いた担当者全員を
+  メンションします。更新時は操作者自身のDiscordアカウントとDiscord未紐付けの担当者は
+  除外します。このメンションは `/todo mention` の運営メンション設定とは
   独立して動作します。
 - **期限リマインド**: `RGA_TODO_REMIND_CHANNEL_ID` を設定すると、毎日
   `RGA_TODO_REMIND_TIME`（JST・既定19:00）に、期限の1日前の未決着TODOと

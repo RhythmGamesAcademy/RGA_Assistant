@@ -197,10 +197,12 @@ def resolve_assignment_mentions(
     """Resolve newly assigned Todo users to Discord user IDs to mention.
 
     ``users`` is the webhook's ``users`` list (``{id, name, discordUserId}``).
-    Members without a linked Discord user ID are skipped. The actor's own
-    Discord account is skipped so assigning a TODO to yourself never mentions
-    you. Callers pass only newly added assignee IDs so members who were
-    already assigned (and mentioned before) are not mentioned again.
+    Members without a linked Discord user ID are skipped. When
+    ``actor_user_id`` is given, the actor's own Discord account is skipped so
+    assigning a TODO to yourself during an update never mentions you. New
+    TODO announcements pass ``None`` so the creator is mentioned too when
+    assigned. Callers pass only newly added assignee IDs on updates so members
+    who were already assigned (and mentioned before) are not mentioned again.
     """
     if not isinstance(assignee_ids, list) or not assignee_ids:
         return []
@@ -1542,10 +1544,10 @@ class TodoReminderScheduler:
                     continue
             if fetched:
                 new_todos.append(fetched)
+                # 新規作成時は作成者自身も含め、紐付いた担当者全員をメンションする。
                 for discord_id in resolve_assignment_mentions(
                     event.get("users"),
                     fetched.get("assigneeIds"),
-                    fetched.get("user_id"),
                 ):
                     if discord_id not in new_todo_mentions:
                         new_todo_mentions.append(discord_id)
