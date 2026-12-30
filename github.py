@@ -281,6 +281,7 @@ class GitHubWebhookHandler:
             await channel.send(
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions.none(),
+                silent=True,
             )
         except discord.HTTPException:
             logger.exception("Failed to send GitHub push notification")

@@ -308,7 +308,8 @@ fail if run from another directory.
   warning). `RGA_GITHUB_REPOS` is a case-insensitive `owner/repo` allowlist
   (empty = accept every repo). Dedupes `X-GitHub-Delivery` in memory (500
   entries); Discord send failures return 500 so GitHub retries. Embeds list up
-  to 8 commits, branch, actor, and compare link; mentions are disabled.
+  to 8 commits, branch, actor, and compare link; mentions are disabled and
+  messages are sent silently (`silent=True`, no notification).
 - Meeting log (`/meeting-log`, Phase 6): enabled only when `RGA_GEMINI_API_KEY`
   is set; the command is added to the tree from a
   `build_meeting_log_command(config, database, gemini)` factory. Window is

@@ -381,7 +381,8 @@ Payload URLも更新してください（TodoTodoの `/webhook/todotodo` と同�
 - 通知対象は `RGA_GITHUB_REPOS` に一致するリポジトリ（空ならすべて）の全ブランチ・タグです。
 - Embedにはリポジトリ名、ブランチ、実行者、コミット一覧（最大8件、残りは「…他N件」）、
   GitHubへのリンク（compare URL）を表示します。ブランチ削除・新規ブランチ・force pushも
-  区別して表示します。メンションは無効（`allowed_mentions=none`）です。
+  区別して表示します。メンションは無効（`allowed_mentions=none`）で、通知音なしの
+  サイレント投稿（`@silent` 相当）です。
 - 署名検証は `X-Hub-Signature-256`（HMAC-SHA256）で行います。未設定の場合は署名検証を行わず
   受信するため、公開トンネルを使う場合は必ず設定してください。
 - 同じ `X-GitHub-Delivery` の再配信はメモリ上で重複排除します（プロセス再起動でクリア）。

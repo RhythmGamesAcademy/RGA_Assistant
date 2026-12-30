@@ -272,6 +272,7 @@ class GitHubWebhookHandlerTests(unittest.IsolatedAsyncioTestCase):
         sent = self.channel.send.await_args.kwargs
         self.assertEqual(sent["embed"].title, "acme/repo にプッシュ")
         self.assertIsInstance(sent["allowed_mentions"], discord.AllowedMentions)
+        self.assertTrue(sent["silent"])
 
     async def test_rejects_invalid_signature(self) -> None:
         response = await self.handler.handle_webhook(
