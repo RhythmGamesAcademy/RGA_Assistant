@@ -272,6 +272,7 @@ describe("pageLayout", () => {
     expect(out).toContain("@media (max-width: 820px)");
     expect(out).toContain("background: #0f172a");
     expect(out).toContain("background: #fff");
+    expect(out).not.toContain("Mincho");
     expect(out).toContain('<form class="logout-form" method="post" action="/auth/logout">');
     expect(out).toContain("ログアウト");
   });

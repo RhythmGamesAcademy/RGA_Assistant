@@ -131,7 +131,7 @@ export const DOCUMENT_STYLES = html`<style>
   --ai: #33557f;
   --ai-deep: #1f3a5f;
   --ochre: #c89b45;
-  --font-display: "Yu Mincho", "Hiragino Mincho ProN", "Noto Serif JP", "Songti SC", serif;
+  --font-display: "Noto Sans JP", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Segoe UI", sans-serif;
   --font-body: "Noto Sans JP", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
