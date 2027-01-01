@@ -12,3 +12,5 @@ docs/
 web/node_modules/
 web/.vercel/
 .superpowers/
+.vercel
+local.AGENTS.md
