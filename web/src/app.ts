@@ -1,7 +1,11 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 
-import { parsePeriod, resolveRange } from "./analytics.js";
+import {
+  parseAnnouncementLanguage,
+  parsePeriod,
+  resolveRange,
+} from "./analytics.js";
 import {
   SESSION_COOKIE,
   STATE_COOKIE,
@@ -225,8 +229,14 @@ export function createApp(deps: AppDeps): Hono {
     const key = parsePeriod(c.req.query("days"), "30");
     const sort =
       c.req.query("sort") === "reactions" ? "reactions" : "newest";
+    const language = parseAnnouncementLanguage(c.req.query("lang"));
     const range = resolveRange(key, now);
-    const data = await source.announcements(config.discordGuildId, range, sort);
+    const data = await source.announcements(
+      config.discordGuildId,
+      range,
+      sort,
+      language,
+    );
     return c.html(String(await renderAnnouncementsPage(data, key)));
   });
 

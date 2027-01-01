@@ -1,11 +1,15 @@
 import {
+  announcementLanguageForChannel,
   averageIntervalDays,
   bestPostingSlot,
   buildHeatmap,
   jstDateTime,
   jstDateString,
 } from "./analytics.js";
-import type { DateRange } from "./analytics.js";
+import type {
+  AnnouncementLanguageFilter,
+  DateRange,
+} from "./analytics.js";
 import type {
   AnnouncementItem,
   AnnouncementsData,
@@ -578,17 +582,30 @@ async function loadAnnouncements(
   guildId: string,
   range: DateRange,
   sort: "newest" | "reactions",
+  language: AnnouncementLanguageFilter,
 ): Promise<AnnouncementsData> {
   const rows = await queryAnnouncementRows(
     sql,
     range,
     sort,
-    ANNOUNCEMENTS_PAGE_LIMIT,
+    language === "all" ? ANNOUNCEMENTS_PAGE_LIMIT : null,
   );
+  const announcements = rows.map((row) =>
+    toAnnouncementItem(row, guildId),
+  );
+  const filtered =
+    language === "all"
+      ? announcements
+      : announcements.filter(
+          (announcement) =>
+            announcementLanguageForChannel(announcement.channelId) ===
+            language,
+        );
   return {
     range,
     sort,
-    announcements: rows.map((row) => toAnnouncementItem(row, guildId)),
+    language,
+    announcements: filtered.slice(0, ANNOUNCEMENTS_PAGE_LIMIT),
   };
 }
 
@@ -652,8 +669,8 @@ export function createNeonDataSource(
   return {
     overview: (guildId, range, current) =>
       loadOverview(sql, now, guildId, range, current),
-    announcements: (guildId, range, sort) =>
-      loadAnnouncements(sql, guildId, range, sort),
+    announcements: (guildId, range, sort, language) =>
+      loadAnnouncements(sql, guildId, range, sort, language),
     regulars: (guildId, current) => loadRegulars(sql, guildId, current),
     daily: (guildId, range) => loadDaily(sql, guildId, range),
   };

@@ -1,5 +1,12 @@
 export type PeriodKey = "7" | "30" | "90" | "all";
 
+export type AnnouncementLanguage = "ja" | "en" | "other";
+
+export type AnnouncementLanguageFilter = "all" | "ja" | "en";
+
+export const JAPANESE_ANNOUNCEMENT_CHANNEL_ID = "1518532515353333862";
+export const ENGLISH_ANNOUNCEMENT_CHANNEL_ID = "1551601251626651649";
+
 export interface DateRange {
   key: PeriodKey;
   startDate: string | null;
@@ -9,14 +16,23 @@ export interface DateRange {
 export interface HeatmapCell {
   weekday: number;
   bucket: number;
-  average: number | null;
   count: number;
 }
 
 const PERIOD_KEYS: readonly PeriodKey[] = ["7", "30", "90", "all"];
+const ANNOUNCEMENT_LANGUAGE_FILTERS: readonly AnnouncementLanguageFilter[] = [
+  "all",
+  "ja",
+  "en",
+];
+const ANNOUNCEMENT_LANGUAGE_BY_CHANNEL: Readonly<
+  Record<string, AnnouncementLanguage>
+> = {
+  [JAPANESE_ANNOUNCEMENT_CHANNEL_ID]: "ja",
+  [ENGLISH_ANNOUNCEMENT_CHANNEL_ID]: "en",
+};
 const HEATMAP_WEEKDAYS = 7;
 const HEATMAP_BUCKETS = 8;
-const HOURS_PER_BUCKET = 3;
 const JST_TIME_ZONE = "Asia/Tokyo";
 
 const jstFormatter = new Intl.DateTimeFormat("en-US", {
@@ -102,6 +118,27 @@ export function parsePeriod(
   return PERIOD_KEYS.includes(value as PeriodKey)
     ? (value as PeriodKey)
     : fallback;
+}
+
+/** Parse a language filter query value, falling back to "all". */
+export function parseAnnouncementLanguage(
+  value: string | undefined,
+): AnnouncementLanguageFilter {
+  return ANNOUNCEMENT_LANGUAGE_FILTERS.includes(
+    value as AnnouncementLanguageFilter,
+  )
+    ? (value as AnnouncementLanguageFilter)
+    : "all";
+}
+
+/**
+ * Classify an announcement by its posting channel. Only the two configured
+ * announcement channels are classified; any other channel is "other".
+ */
+export function announcementLanguageForChannel(
+  channelId: string,
+): AnnouncementLanguage {
+  return ANNOUNCEMENT_LANGUAGE_BY_CHANNEL[channelId] ?? "other";
 }
 
 /**

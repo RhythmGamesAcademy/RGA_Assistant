@@ -132,6 +132,7 @@ function makeAnnouncementsData(
   return {
     range: makeRange("30"),
     sort: "reactions",
+    language: "all",
     announcements: [
       makeAnnouncement({
         messageId: "1001",
@@ -507,10 +508,48 @@ describe("renderAnnouncementsPage", () => {
     );
   });
 
+  it("言語の絞り込みリンクを表示し、選択中は他の条件と組み合わせて保つ", async () => {
+    const allOut = await render(
+      renderAnnouncementsPage(makeAnnouncementsData(), "30"),
+    );
+    expect(allOut).toContain(
+      '<a href="/announcements?days=30&sort=reactions" class="active" aria-current="true">すべて</a>',
+    );
+    expect(allOut).toContain(
+      'href="/announcements?days=30&sort=reactions&lang=ja"',
+    );
+    expect(allOut).toContain(
+      'href="/announcements?days=30&sort=reactions&lang=en"',
+    );
+    expect(allOut).not.toContain("混合");
+    expect(allOut).not.toContain("lang=mixed");
+
+    const filteredOut = await render(
+      renderAnnouncementsPage(
+        makeAnnouncementsData({ language: "ja" }),
+        "30",
+      ),
+    );
+    expect(filteredOut).toContain(
+      'href="/announcements?days=7&sort=reactions&lang=ja"',
+    );
+    expect(filteredOut).toContain(
+      'href="/announcements?days=30&sort=newest&lang=ja"',
+    );
+    expect(filteredOut).toContain(
+      '<a href="/announcements?days=30&sort=reactions&lang=ja" class="active" aria-current="true">日本語</a>',
+    );
+  });
+
   it("0件のときは空メッセージとリンクを表示する", async () => {
     const out = await render(
       renderAnnouncementsPage(
-        { range: makeRange("7"), sort: "newest", announcements: [] },
+        {
+          range: makeRange("7"),
+          sort: "newest",
+          language: "all",
+          announcements: [],
+        },
         "7",
       ),
     );
@@ -518,6 +557,19 @@ describe("renderAnnouncementsPage", () => {
     expect(out).toContain('href="/announcements?days=7&sort=reactions"');
     expect(out).toContain('href="/announcements?days=30&sort=newest"');
     expect(out).not.toMatch(/NaN|undefined/);
+
+    const filteredOut = await render(
+      renderAnnouncementsPage(
+        {
+          range: makeRange("7"),
+          sort: "newest",
+          language: "en",
+          announcements: [],
+        },
+        "7",
+      ),
+    );
+    expect(filteredOut).toContain("該当する告知はありません");
   });
 
   it("抜粋・表示名・絵文字をエスケープし、Discord 以外の URL はリンクにしない", async () => {

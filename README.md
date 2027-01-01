@@ -536,8 +536,8 @@ python -m tools.backfill_activity
 
 ページ:
 
-- `/` 概要（期間別サマリー・常連数・日別推移・告知リアクションのヒートマップ・最新告知）
-- `/announcements` 告知分析（最大100件、`sort=newest` / `sort=reactions`）
+- `/` 概要（期間別サマリー・常連数・日別推移・チャットのヒートマップ・最新告知）
+- `/announcements` 告知分析（最大100件、`sort=newest` / `sort=reactions`、`lang=ja|en` で投稿チャンネルによる言語絞り込み。`1518532515353333862` が日本語、`1551601251626651649` が英語）
 - `/regulars` 常連一覧
 - `/daily` 日別データ
 - 期間は `days=7|30|90|all` で切り替えます（既定は `30`。`all` は全期間）。

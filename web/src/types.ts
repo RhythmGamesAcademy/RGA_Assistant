@@ -1,6 +1,10 @@
 import type { NeonQueryFunction } from "@neondatabase/serverless";
 
-import type { DateRange, HeatmapCell } from "./analytics.js";
+import type {
+  AnnouncementLanguageFilter,
+  DateRange,
+  HeatmapCell,
+} from "./analytics.js";
 
 export type Sql = NeonQueryFunction<false, false>;
 
@@ -49,6 +53,7 @@ export interface OverviewData {
 export interface AnnouncementsData {
   range: DateRange;
   sort: "newest" | "reactions";
+  language: AnnouncementLanguageFilter;
   announcements: AnnouncementItem[];
 }
 
@@ -76,6 +81,7 @@ export interface DataSource {
     guildId: string,
     range: DateRange,
     sort: "newest" | "reactions",
+    language: AnnouncementLanguageFilter,
   ): Promise<AnnouncementsData>;
   regulars(guildId: string, now: Date): Promise<RegularsData>;
   daily(guildId: string, range: DateRange): Promise<DailyData>;

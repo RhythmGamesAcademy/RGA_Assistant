@@ -40,7 +40,12 @@ const FAKE_DB_ERROR_DETAIL = "fake-db-error-detail-secret";
 
 interface RecordedCalls {
   overview: { guildId: string; range: DateRange; now?: Date }[];
-  announcements: { guildId: string; range: DateRange; sort: string }[];
+  announcements: {
+    guildId: string;
+    range: DateRange;
+    sort: string;
+    language: string;
+  }[];
   regulars: { guildId: string; now: Date }[];
   daily: { guildId: string; range: DateRange }[];
 }
@@ -74,9 +79,14 @@ function makeSource(): { source: DataSource; calls: RecordedCalls } {
       calls.overview.push({ guildId, range, now });
       return makeOverview(range);
     },
-    async announcements(guildId, range, sort): Promise<AnnouncementsData> {
-      calls.announcements.push({ guildId, range, sort });
-      return { range, sort, announcements: [] };
+    async announcements(
+      guildId,
+      range,
+      sort,
+      language,
+    ): Promise<AnnouncementsData> {
+      calls.announcements.push({ guildId, range, sort, language });
+      return { range, sort, language, announcements: [] };
     },
     async regulars(guildId, now): Promise<RegularsData> {
       calls.regulars.push({ guildId, now });
@@ -716,14 +726,15 @@ describe("ログイン済みページ", () => {
         endDate: "2026-12-26",
       },
       sort: "newest",
+      language: "all",
     });
   });
 
-  it("GET /announcements?days=7&sort=reactions は range と sort を渡す", async () => {
+  it("GET /announcements?days=7&sort=reactions&lang=ja は range・sort・言語を渡す", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
     const res = await app.request(
-      "http://localhost/announcements?days=7&sort=reactions",
+      "http://localhost/announcements?days=7&sort=reactions&lang=ja",
       {
         headers: { Cookie: cookieHeader(name, value) },
       },
@@ -738,14 +749,15 @@ describe("ログイン済みページ", () => {
         endDate: "2026-12-26",
       },
       sort: "reactions",
+      language: "ja",
     });
   });
 
-  it("不正な days / sort は既定値にフォールバックする", async () => {
+  it("不正な days / sort / lang は既定値にフォールバックする", async () => {
     const { app, calls } = setup();
     const [name, value] = sessionCookie();
     const res = await app.request(
-      "http://localhost/announcements?days=999&sort=unknown",
+      "http://localhost/announcements?days=999&sort=unknown&lang=other",
       {
         headers: { Cookie: cookieHeader(name, value) },
       },
@@ -753,6 +765,7 @@ describe("ログイン済みページ", () => {
     expect(res.status).toBe(200);
     expect(calls.announcements[0].range.key).toBe("30");
     expect(calls.announcements[0].sort).toBe("newest");
+    expect(calls.announcements[0].language).toBe("all");
   });
 
   it("GET /regulars は 200 で固定 now を source に渡す", async () => {

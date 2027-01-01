@@ -573,9 +573,15 @@ describe("createNeonDataSource.announcements", () => {
     ]);
     const source = createNeonDataSource(sql);
 
-    const data = await source.announcements("111", FIXED_RANGE, "reactions");
+    const data = await source.announcements(
+      "111",
+      FIXED_RANGE,
+      "reactions",
+      "all",
+    );
 
     expect(data.sort).toBe("reactions");
+    expect(data.language).toBe("all");
     expect(data.range).toEqual(FIXED_RANGE);
     expect(data.announcements).toHaveLength(1);
     expect(data.announcements[0].messageId).toBe("101");
@@ -611,6 +617,77 @@ describe("createNeonDataSource.announcements", () => {
     );
     expect(normalized).not.toContain("posted_at >=");
     expect(calls[0].params).toEqual(["2026-12-26", 100]);
+  });
+
+  it("言語フィルターで投稿チャンネルから絞り込み、SQL の LIMIT 前に全件取得する", async () => {
+    const rows = [
+      {
+        message_id: "1",
+        channel_id: "1518532515353333862",
+        posted_at: "2026-12-25T15:00:00.000Z",
+        author_name: "運営",
+        excerpt: "本日の告知",
+        reaction_count: "1",
+        unique_reactors: "1",
+        reactions: [],
+      },
+      {
+        message_id: "2",
+        channel_id: "1551601251626651649",
+        posted_at: "2026-12-25T14:00:00.000Z",
+        author_name: "運営",
+        excerpt: "Announcement for members",
+        reaction_count: "2",
+        unique_reactors: "1",
+        reactions: [],
+      },
+      {
+        message_id: "3",
+        channel_id: "1518532515353333862",
+        posted_at: "2026-12-25T13:00:00.000Z",
+        author_name: "運営",
+        excerpt: "Newイベントのお知らせ",
+        reaction_count: "3",
+        unique_reactors: "1",
+        reactions: [],
+      },
+      {
+        message_id: "4",
+        channel_id: "900",
+        posted_at: "2026-12-25T12:00:00.000Z",
+        author_name: "運営",
+        excerpt: "Unknown channel announcement",
+        reaction_count: "4",
+        unique_reactors: "1",
+        reactions: [],
+      },
+    ];
+    const { sql, calls } = createFakeSql(() => rows);
+    const source = createNeonDataSource(sql);
+
+    const english = await source.announcements(
+      "111",
+      FIXED_RANGE,
+      "newest",
+      "en",
+    );
+    expect(english.language).toBe("en");
+    expect(english.announcements.map((item) => item.messageId)).toEqual(["2"]);
+
+    const japanese = await source.announcements(
+      "111",
+      FIXED_RANGE,
+      "newest",
+      "ja",
+    );
+    expect(japanese.language).toBe("ja");
+    expect(japanese.announcements.map((item) => item.messageId)).toEqual([
+      "1",
+      "3",
+    ]);
+    const normalized = normalizeSql(calls[0].text);
+    expect(normalized).not.toContain("LIMIT");
+    expect(calls[0].params).toEqual(["2026-12-26", "2026-12-20"]);
   });
 });
 

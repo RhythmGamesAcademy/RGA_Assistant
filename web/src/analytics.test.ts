@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  announcementLanguageForChannel,
   averageIntervalDays,
   bestPostingSlot,
   buildHeatmap,
+  ENGLISH_ANNOUNCEMENT_CHANNEL_ID,
   formatNumber,
+  JAPANESE_ANNOUNCEMENT_CHANNEL_ID,
   jstDateTime,
   jstDateString,
+  parseAnnouncementLanguage,
   parsePeriod,
   resolveRange,
 } from "./analytics";
@@ -88,6 +92,40 @@ describe("parsePeriod", () => {
     expect(parsePeriod("", "30")).toBe("30");
     expect(parsePeriod(undefined, "90")).toBe("90");
     expect(parsePeriod(" 30", "7")).toBe("7");
+  });
+});
+
+describe("parseAnnouncementLanguage", () => {
+  it("有効な言語フィルターはそのまま返す", () => {
+    expect(parseAnnouncementLanguage("all")).toBe("all");
+    expect(parseAnnouncementLanguage("ja")).toBe("ja");
+    expect(parseAnnouncementLanguage("en")).toBe("en");
+  });
+
+  it("不正値や未指定は all を返す", () => {
+    expect(parseAnnouncementLanguage("mixed")).toBe("all");
+    expect(parseAnnouncementLanguage("other")).toBe("all");
+    expect(parseAnnouncementLanguage("")).toBe("all");
+    expect(parseAnnouncementLanguage(undefined)).toBe("all");
+  });
+});
+
+describe("announcementLanguageForChannel", () => {
+  it("日本語の告知チャンネルは ja", () => {
+    expect(
+      announcementLanguageForChannel(JAPANESE_ANNOUNCEMENT_CHANNEL_ID),
+    ).toBe("ja");
+  });
+
+  it("英語の告知チャンネルは en", () => {
+    expect(announcementLanguageForChannel(ENGLISH_ANNOUNCEMENT_CHANNEL_ID)).toBe(
+      "en",
+    );
+  });
+
+  it("対象外のチャンネルは other", () => {
+    expect(announcementLanguageForChannel("900")).toBe("other");
+    expect(announcementLanguageForChannel("")).toBe("other");
   });
 });
 
