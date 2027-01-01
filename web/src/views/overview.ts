@@ -88,8 +88,8 @@ function renderDailyChart(daily: readonly DailyPoint[]) {
   )}</div>
 </div>
 <div class="legend">
-  <span><i style="background:#c7d2fe"></i>平日</span>
-  <span><i style="background:#fbcfe8"></i>土日</span>
+  <span><i style="background:#3f5f8a"></i>平日</span>
+  <span><i style="background:#c89b45"></i>土日</span>
   <span>📣 告知あり</span>
 </div>`;
 }
