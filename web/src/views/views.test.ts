@@ -29,7 +29,6 @@ function makeHeatmap(): HeatmapCell[][] {
     Array.from({ length: 8 }, (_, bucket) => ({
       weekday,
       bucket,
-      average: null,
       count: 0,
     })),
   );
@@ -57,8 +56,8 @@ function makeAnnouncement(
 
 function makeOverview(): OverviewData {
   const heatmap = makeHeatmap();
-  heatmap[1][7] = { weekday: 1, bucket: 7, average: 120, count: 2 };
-  heatmap[0][5] = { weekday: 0, bucket: 5, average: 40.5, count: 2 };
+  heatmap[1][7] = { weekday: 1, bucket: 7, count: 120 };
+  heatmap[0][5] = { weekday: 0, bucket: 5, count: 41 };
   return {
     range: makeRange("30"),
     messageCount: 12840,
@@ -323,9 +322,9 @@ describe("renderOverviewPage", () => {
     expect(out).toContain("直近30日（固定）");
     expect(out).toContain("告知の平均リアクション");
     expect(out).toContain("86.0");
-    expect(out).toContain("反応のいい投稿時間帯");
+    expect(out).toContain("チャットが多い時間帯");
     expect(out).toContain("火曜 21-24時");
-    expect(out).toContain("平均 120.0件 / 告知");
+    expect(out).toContain("発言 120件");
     expect(out).toContain('href="/?days=7"');
     expect(out).toContain(
       '<a href="/?days=30" class="active" aria-current="true">30日</a>',
@@ -348,7 +347,7 @@ describe("renderOverviewPage", () => {
     expect(out).toContain('<form class="logout-form" method="post" action="/auth/logout">');
   });
 
-  it("告知マーク付きの日別バーとヒートマップを表示する", async () => {
+  it("告知マーク付きの日別バーとチャットのヒートマップを表示する", async () => {
     const out = await render(renderOverviewPage(makeOverview(), "30", null));
     expect(out.match(/style="height:\d+%"/g) ?? []).toHaveLength(3);
     expect(out).toContain('<div class="bar" style="height:50%"></div>');
@@ -377,10 +376,12 @@ describe("renderOverviewPage", () => {
       expect(out).toContain(`<th scope="col">${header}</th>`);
     }
     expect(out.match(/<td class="blank">—<\/td>/g) ?? []).toHaveLength(54);
-    expect(out).toContain(">120.0</td>");
-    expect(out).toContain(">40.5</td>");
-    expect(out).toContain("告知の実績なし");
-    expect(out).toContain("選択期間の告知");
+    expect(out).toContain(">120</td>");
+    expect(out).toContain(">41</td>");
+    expect(out).toContain("発言なし");
+    expect(out).toContain("チャットのヒートマップ");
+    expect(out).toContain("選択期間");
+    expect(out).not.toContain("告知反応ヒートマップ");
     expect(out).not.toContain("過去の全告知");
     expect(out).toContain('class="chart-scroll"');
   });

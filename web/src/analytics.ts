@@ -172,55 +172,54 @@ export function averageIntervalDays(activeDays: number): number | null {
 }
 
 /**
- * Aggregate announcement reaction averages into 7 weekday rows (Monday=0)
- * by 8 three-hour JST buckets (0-3 ... 21-24). Empty cells have average null.
+ * Build 7 weekday rows (Monday=0) by 8 three-hour JST buckets (0-3 ... 21-24)
+ * from per-slot message counts. Empty cells have count 0.
  */
 export function buildHeatmap(
-  announcements: { postedAt: string; reactionCount: number }[],
+  rows: readonly HeatmapCell[],
 ): HeatmapCell[][] {
-  const sums = Array.from({ length: HEATMAP_WEEKDAYS }, () =>
-    new Array<number>(HEATMAP_BUCKETS).fill(0),
-  );
-  const counts = Array.from({ length: HEATMAP_WEEKDAYS }, () =>
-    new Array<number>(HEATMAP_BUCKETS).fill(0),
+  const grid = Array.from({ length: HEATMAP_WEEKDAYS }, (_, weekday) =>
+    Array.from({ length: HEATMAP_BUCKETS }, (_, bucket) => ({
+      weekday,
+      bucket,
+      count: 0,
+    })),
   );
 
-  for (const announcement of announcements) {
-    const { weekday, hour } = jstDateTime(announcement.postedAt);
-    const bucket = Math.floor(hour / HOURS_PER_BUCKET);
-    sums[weekday][bucket] += announcement.reactionCount;
-    counts[weekday][bucket] += 1;
+  for (const row of rows) {
+    if (
+      !Number.isInteger(row.weekday) ||
+      row.weekday < 0 ||
+      row.weekday >= HEATMAP_WEEKDAYS ||
+      !Number.isInteger(row.bucket) ||
+      row.bucket < 0 ||
+      row.bucket >= HEATMAP_BUCKETS ||
+      !Number.isFinite(row.count) ||
+      row.count <= 0
+    ) {
+      continue;
+    }
+    grid[row.weekday][row.bucket].count += row.count;
   }
 
-  return sums.map((row, weekday) =>
-    row.map((sum, bucket) => {
-      const count = counts[weekday][bucket];
-      return {
-        weekday,
-        bucket,
-        average: count > 0 ? sum / count : null,
-        count,
-      };
-    }),
-  );
+  return grid;
 }
 
 /**
- * Pick the cell with the highest average among cells with count > 0.
+ * Pick the cell with the highest message count among cells with count > 0.
  * Ties are broken by weekday, then bucket, ascending.
  */
 export function bestPostingSlot(heatmap: HeatmapCell[][]): HeatmapCell | null {
   let best: HeatmapCell | null = null;
   for (const row of heatmap) {
     for (const cell of row) {
-      if (cell.count <= 0 || cell.average === null) {
+      if (cell.count <= 0) {
         continue;
       }
       if (
         best === null ||
-        best.average === null ||
-        cell.average > best.average ||
-        (cell.average === best.average &&
+        cell.count > best.count ||
+        (cell.count === best.count &&
           (cell.weekday < best.weekday ||
             (cell.weekday === best.weekday && cell.bucket < best.bucket)))
       ) {

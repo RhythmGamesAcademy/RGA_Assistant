@@ -26,11 +26,11 @@ function isWeekend(date: string): boolean {
   return weekday === 0 || weekday === 6;
 }
 
-function heatLevel(average: number, maxAverage: number): string {
-  if (maxAverage <= 0) {
+function heatLevel(count: number, maxCount: number): string {
+  if (maxCount <= 0) {
     return "h1";
   }
-  const ratio = average / maxAverage;
+  const ratio = count / maxCount;
   if (ratio > 0.75) {
     return "h4";
   }
@@ -95,13 +95,10 @@ function renderDailyChart(daily: readonly DailyPoint[]) {
 }
 
 function renderHeatmap(data: OverviewData) {
-  const maxAverage = data.heatmap.reduce(
+  const maxCount = data.heatmap.reduce(
     (max, row) =>
       row.reduce(
-        (rowMax, cell) =>
-          cell.average !== null && cell.average > rowMax
-            ? cell.average
-            : rowMax,
+        (rowMax, cell) => (cell.count > rowMax ? cell.count : rowMax),
         max,
       ),
     0,
@@ -109,23 +106,23 @@ function renderHeatmap(data: OverviewData) {
   const rows = WEEKDAY_LABELS.map((weekdayLabel, weekday) => {
     const cells = BUCKET_LABELS.map((_, bucket) => {
       const cell = data.heatmap[weekday]?.[bucket];
-      if (!cell || cell.average === null || cell.count <= 0) {
+      if (!cell || cell.count <= 0) {
         return html`<td class="blank">—</td>`;
       }
-      const title = `${weekdayLabel}曜 ${bucketLabel(bucket)} 平均 ${formatAverage(cell.average)}件（告知${cell.count}件）`;
-      return html`<td class="${heatLevel(cell.average, maxAverage)}" title="${title}">${formatAverage(cell.average)}</td>`;
+      const title = `${weekdayLabel}曜 ${bucketLabel(bucket)} ${formatNumber(cell.count)}件`;
+      return html`<td class="${heatLevel(cell.count, maxCount)}" title="${title}">${formatNumber(cell.count)}</td>`;
     });
     return html`<tr><th scope="row">${weekdayLabel}</th>${cells}</tr>`;
   });
-  return html`<table class="heat" aria-label="告知反応ヒートマップ">
+  return html`<table class="heat" aria-label="チャットのヒートマップ">
 <thead><tr><th></th>${BUCKET_LABELS.map(
     (label) => html`<th scope="col">${label}</th>`,
   )}</tr></thead>
 <tbody>${rows}</tbody>
 </table>
 <div class="legend">
-  <span>色が濃いほど反応が多い</span>
-  <span>— は告知の実績なし</span>
+  <span>色が濃いほど発言が多い</span>
+  <span>— は発言なし</span>
 </div>`;
 }
 
@@ -174,9 +171,9 @@ export function renderOverviewPage(
       ? "—"
       : `${weekdayLabel}曜 ${bucketLabel(bestSlot.bucket)}`;
   const bestSlotSub =
-    bestSlot === null || bestSlot.average === null
-      ? "告知の実績がまだありません"
-      : `平均 ${formatAverage(bestSlot.average)}件 / 告知`;
+    bestSlot === null
+      ? "発言がまだありません"
+      : `発言 ${formatNumber(bestSlot.count)}件`;
 
   const topDayText =
     data.topDay === null
@@ -215,7 +212,7 @@ export function renderOverviewPage(
     <div class="k-sub">告知 ${formatNumber(data.announcementCount)}件の平均</div>
   </div>
   <div class="kpi">
-    <div class="k-label">反応のいい投稿時間帯</div>
+    <div class="k-label">チャットが多い時間帯</div>
     <div class="k-value k-value-slot">${bestSlotText}</div>
     <div class="k-sub">${bestSlotSub}</div>
   </div>
@@ -228,8 +225,8 @@ export function renderOverviewPage(
     ${renderDailyChart(data.daily)}
   </section>
   <section class="panel">
-    <h2>告知反応ヒートマップ</h2>
-    <p class="p-sub">曜日 × 時間帯ごとの平均リアクション数（選択期間の告知）</p>
+    <h2>チャットのヒートマップ</h2>
+    <p class="p-sub">曜日 × 時間帯ごとのメッセージ数（選択期間）</p>
     ${renderHeatmap(data)}
   </section>
 </div>

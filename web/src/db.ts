@@ -377,6 +377,50 @@ async function queryActivityRows(
   `;
 }
 
+async function queryMessageHeatmap(
+  sql: Sql,
+  guildId: string,
+  range: DateRange,
+): Promise<Row[]> {
+  const startDate = range.startDate;
+  const endDate = range.endDate;
+  if (startDate === null) {
+    return await sql`
+      SELECT
+        EXTRACT(ISODOW FROM posted_at AT TIME ZONE 'Asia/Tokyo')::int - 1
+          AS weekday,
+        FLOOR(
+          EXTRACT(HOUR FROM posted_at AT TIME ZONE 'Asia/Tokyo') / 3
+        )::int AS bucket,
+        COUNT(*) AS message_count
+      FROM messages
+      WHERE guild_id = ${guildId}
+        AND posted_at < (
+          (${endDate}::date + 1)::timestamp AT TIME ZONE 'Asia/Tokyo'
+        )
+      GROUP BY 1, 2
+      ORDER BY 1, 2
+    `;
+  }
+  return await sql`
+    SELECT
+      EXTRACT(ISODOW FROM posted_at AT TIME ZONE 'Asia/Tokyo')::int - 1
+        AS weekday,
+      FLOOR(
+        EXTRACT(HOUR FROM posted_at AT TIME ZONE 'Asia/Tokyo') / 3
+      )::int AS bucket,
+      COUNT(*) AS message_count
+    FROM messages
+    WHERE guild_id = ${guildId}
+      AND posted_at >= (${startDate}::timestamp AT TIME ZONE 'Asia/Tokyo')
+      AND posted_at < (
+        (${endDate}::date + 1)::timestamp AT TIME ZONE 'Asia/Tokyo'
+      )
+    GROUP BY 1, 2
+    ORDER BY 1, 2
+  `;
+}
+
 const ANNOUNCEMENT_ORDER_CLAUSES = {
   newest: "a.posted_at DESC, a.message_id DESC",
   reactions: "reaction_count DESC, a.posted_at DESC, a.message_id DESC",
@@ -517,6 +561,7 @@ async function loadOverview(
     summary,
     topDayRow,
     activityRows,
+    heatmapRows,
     announcementRows,
     regularCount,
     regularRows,
@@ -524,6 +569,7 @@ async function loadOverview(
     queryMessageSummary(sql, guildId, range),
     queryTopDay(sql, guildId, range),
     queryActivityRows(sql, guildId, range),
+    queryMessageHeatmap(sql, guildId, range),
     queryAnnouncementRows(sql, range, "newest", null),
     queryRegularsCount(sql, guildId, regularStart, today),
     queryRegularRows(
@@ -544,9 +590,10 @@ async function loadOverview(
     range,
   );
   const heatmap = buildHeatmap(
-    announcements.map((announcement) => ({
-      postedAt: announcement.postedAt,
-      reactionCount: announcement.reactionCount,
+    heatmapRows.map((row) => ({
+      weekday: Number(row.weekday),
+      bucket: Number(row.bucket),
+      count: Number(row.message_count),
     })),
   );
   const topDay =

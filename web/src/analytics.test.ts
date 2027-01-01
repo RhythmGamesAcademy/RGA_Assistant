@@ -21,7 +21,6 @@ function emptyHeatmap(): HeatmapCell[][] {
     Array.from({ length: 8 }, (_, bucket) => ({
       weekday,
       bucket,
-      average: null,
       count: 0,
     })),
   );
@@ -194,66 +193,47 @@ describe("averageIntervalDays", () => {
 });
 
 describe("buildHeatmap", () => {
-  it("7行×8列で、告知のない区画は average: null, count: 0", () => {
+  it("7行×8列で、発言のない区画は count: 0", () => {
     const heatmap = buildHeatmap([]);
     expect(heatmap).toHaveLength(7);
     for (const [weekday, row] of heatmap.entries()) {
       expect(row).toHaveLength(8);
       for (const [bucket, cell] of row.entries()) {
-        expect(cell).toEqual({ weekday, bucket, average: null, count: 0 });
+        expect(cell).toEqual({ weekday, bucket, count: 0 });
       }
     }
   });
 
-  it("JST の曜日と3時間区切りにリアクション平均を集計する", () => {
+  it("曜日と3時間区切りのメッセージ数を区画へ集計する", () => {
     const heatmap = buildHeatmap([
-      // 月曜 01:30 JST
-      { postedAt: "2026-12-27T16:30:00Z", reactionCount: 2 },
-      // 月曜 02:00 JST
-      { postedAt: "2026-12-27T17:00:00Z", reactionCount: 4 },
-      // 月曜 03:00 JST（区画 1）
-      { postedAt: "2026-12-27T18:00:00Z", reactionCount: 1 },
-      // 火曜 01:00 JST（UTC では月曜）
-      { postedAt: "2026-12-28T16:00:00Z", reactionCount: 4 },
-      // 火曜 21:30 JST
-      { postedAt: "2026-12-29T12:30:00Z", reactionCount: 5 },
-      // 火曜 23:00 JST
-      { postedAt: "2026-12-29T14:00:00Z", reactionCount: 7 },
+      { weekday: 0, bucket: 0, count: 2 },
+      { weekday: 0, bucket: 0, count: 4 },
+      { weekday: 0, bucket: 1, count: 1 },
+      { weekday: 1, bucket: 7, count: 5 },
     ]);
 
-    expect(heatmap[0][0]).toEqual({
-      weekday: 0,
-      bucket: 0,
-      average: 3,
-      count: 2,
-    });
-    expect(heatmap[0][1]).toEqual({
-      weekday: 0,
-      bucket: 1,
-      average: 1,
-      count: 1,
-    });
-    expect(heatmap[1][0]).toEqual({
-      weekday: 1,
-      bucket: 0,
-      average: 4,
-      count: 1,
-    });
-    expect(heatmap[1][7]).toEqual({
-      weekday: 1,
-      bucket: 7,
-      average: 6,
-      count: 2,
-    });
+    expect(heatmap[0][0]).toEqual({ weekday: 0, bucket: 0, count: 6 });
+    expect(heatmap[0][1]).toEqual({ weekday: 0, bucket: 1, count: 1 });
+    expect(heatmap[1][7]).toEqual({ weekday: 1, bucket: 7, count: 5 });
 
     const populated = heatmap.flat().filter((cell) => cell.count > 0);
-    expect(populated).toHaveLength(4);
-    expect(
-      heatmap
-        .flat()
-        .filter((cell) => cell.count === 0)
-        .every((cell) => cell.average === null),
-    ).toBe(true);
+    expect(populated).toHaveLength(3);
+  });
+
+  it("範囲外の曜日・区画や不正な件数は無視する", () => {
+    const heatmap = buildHeatmap([
+      { weekday: -1, bucket: 0, count: 3 },
+      { weekday: 7, bucket: 0, count: 3 },
+      { weekday: 0, bucket: 8, count: 3 },
+      { weekday: 0, bucket: 0, count: 0 },
+      { weekday: 0, bucket: 0, count: -2 },
+      { weekday: 0, bucket: 0, count: Number.NaN },
+      { weekday: 0, bucket: 0, count: Number.POSITIVE_INFINITY },
+      { weekday: 0, bucket: 0, count: 2 },
+    ]);
+
+    expect(heatmap.flat().filter((cell) => cell.count > 0)).toHaveLength(1);
+    expect(heatmap[0][0].count).toBe(2);
   });
 
   it("各行の配列を共有しない", () => {
@@ -264,35 +244,33 @@ describe("buildHeatmap", () => {
 });
 
 describe("bestPostingSlot", () => {
-  it("count > 0 の区画のうち平均が最大のセルを返す", () => {
+  it("count > 0 の区画のうちメッセージ数が最大のセルを返す", () => {
     const heatmap = buildHeatmap([
-      { postedAt: "2026-12-27T16:30:00Z", reactionCount: 2 },
-      { postedAt: "2026-12-27T17:00:00Z", reactionCount: 4 },
-      { postedAt: "2026-12-29T12:30:00Z", reactionCount: 5 },
-      { postedAt: "2026-12-29T14:00:00Z", reactionCount: 7 },
+      { weekday: 0, bucket: 0, count: 6 },
+      { weekday: 1, bucket: 7, count: 12 },
+      { weekday: 2, bucket: 3, count: 4 },
     ]);
     const best = bestPostingSlot(heatmap);
     expect(best).toBe(heatmap[1][7]);
     expect(best).toMatchObject({
       weekday: 1,
       bucket: 7,
-      average: 6,
-      count: 2,
+      count: 12,
     });
   });
 
   it("同点は weekday → bucket の昇順で先頭を返す", () => {
     const heatmap = emptyHeatmap();
-    heatmap[3][5] = { weekday: 3, bucket: 5, average: 4, count: 2 };
-    heatmap[1][7] = { weekday: 1, bucket: 7, average: 4, count: 1 };
-    heatmap[1][2] = { weekday: 1, bucket: 2, average: 4, count: 1 };
+    heatmap[3][5] = { weekday: 3, bucket: 5, count: 4 };
+    heatmap[1][7] = { weekday: 1, bucket: 7, count: 4 };
+    heatmap[1][2] = { weekday: 1, bucket: 2, count: 4 };
     expect(bestPostingSlot(heatmap)).toBe(heatmap[1][2]);
   });
 
-  it("count が 0 の区画は平均が高くても対象外", () => {
+  it("count が 0 の区画は対象外", () => {
     const heatmap = emptyHeatmap();
-    heatmap[0][0] = { weekday: 0, bucket: 0, average: 999, count: 0 };
-    heatmap[4][3] = { weekday: 4, bucket: 3, average: 2, count: 1 };
+    heatmap[0][0] = { weekday: 0, bucket: 0, count: 0 };
+    heatmap[4][3] = { weekday: 4, bucket: 3, count: 2 };
     expect(bestPostingSlot(heatmap)).toBe(heatmap[4][3]);
   });
 

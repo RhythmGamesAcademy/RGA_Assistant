@@ -347,6 +347,12 @@ describe("createNeonDataSource.overview", () => {
 
     const { sql, calls } = createFakeSql((text) => {
       if (text.includes("FROM announcements")) return announcementRows;
+      if (text.includes("EXTRACT(ISODOW")) {
+        return [
+          { weekday: "1", bucket: "0", message_count: "12" },
+          { weekday: "5", bucket: "7", message_count: "5" },
+        ];
+      }
       if (text.includes("LEFT JOIN users")) {
         return [
           {
@@ -437,7 +443,12 @@ describe("createNeonDataSource.overview", () => {
     });
     expect(data.heatmap).toHaveLength(7);
     expect(data.heatmap.every((row) => row.length === 8)).toBe(true);
-    expect(data.bestSlot).not.toBeNull();
+    expect(data.heatmap[1][0]).toEqual({ weekday: 1, bucket: 0, count: 12 });
+    expect(data.heatmap[5][7]).toEqual({ weekday: 5, bucket: 7, count: 5 });
+    expect(
+      data.heatmap.flat().filter((cell) => cell.count > 0),
+    ).toHaveLength(2);
+    expect(data.bestSlot).toEqual({ weekday: 1, bucket: 0, count: 12 });
     expect(data.latestAnnouncements).toHaveLength(5);
     expect(data.latestAnnouncements.map((item) => item.messageId)).toEqual([
       "101",
@@ -456,10 +467,18 @@ describe("createNeonDataSource.overview", () => {
         normalized.includes("FROM messages") && !normalized.includes("HAVING")
       );
     });
-    expect(messagesCalls).toHaveLength(3);
+    expect(messagesCalls).toHaveLength(4);
     for (const call of messagesCalls) {
       expect(call.params).toEqual(["111", "2026-12-20", "2026-12-26"]);
     }
+    const heatmapCall = calls.find((call) =>
+      normalizeSql(call.text).includes("EXTRACT(ISODOW"),
+    );
+    expect(heatmapCall?.params).toEqual(["111", "2026-12-20", "2026-12-26"]);
+    expect(normalizeSql(heatmapCall?.text ?? "")).toContain("GROUP BY 1, 2");
+    expect(normalizeSql(heatmapCall?.text ?? "")).toContain(
+      "AT TIME ZONE 'Asia/Tokyo'",
+    );
     const regularsCalls = calls.filter((call) =>
       normalizeSql(call.text).includes("HAVING"),
     );
@@ -523,6 +542,14 @@ describe("createNeonDataSource.overview", () => {
         !normalizeSql(call.text).includes("GROUP BY"),
     );
     expect(summaryCall?.params).toEqual(["111", "2026-12-26"]);
+
+    const heatmapCall = calls.find((call) =>
+      normalizeSql(call.text).includes("EXTRACT(ISODOW"),
+    );
+    expect(heatmapCall?.params).toEqual(["111", "2026-12-26"]);
+    expect(normalizeSql(heatmapCall?.text ?? "")).not.toContain(
+      "posted_at >=",
+    );
   });
 
   it("明示した現在時刻を常連30日窓の基準日に使う", async () => {
@@ -608,7 +635,7 @@ describe("createNeonDataSource.announcements", () => {
     const { sql, calls } = createFakeSql(() => []);
     const source = createNeonDataSource(sql);
 
-    const data = await source.announcements("111", ALL_RANGE, "newest");
+    const data = await source.announcements("111", ALL_RANGE, "newest", "all");
 
     expect(data.announcements).toEqual([]);
     const normalized = normalizeSql(calls[0].text);
