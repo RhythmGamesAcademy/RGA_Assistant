@@ -191,6 +191,27 @@ fail if run from another directory.
   an `http(s)://` origin with no trailing slash. Discord OAuth2 redirect URL is
   `<APP_ORIGIN>/auth/callback`; scope is `identify guilds.members.read`.
 - Legacy vars still read: `RGA_TICKET_CATEGORY_ID`, `RGA_REMINDER_DAYS`.
+- Hot reload: while running, `main.py` polls `.setting` every 5 seconds
+  (`CONFIG_RELOAD_POLL_SECONDS`) via `SettingsReloader` in `config.py`.
+  `ReloadableConfig` exposes the current frozen `Config` to components, and
+  `RGAAssistant.reload_config_if_changed()` applies it. Only `.setting` is
+  re-read; `.env` and OS environment are snapshotted at startup (priority
+  preserved: OS env > `.setting` > `.env`). A changed file is validated first;
+  invalid config logs an error and keeps the old config (the invalid text is
+  remembered so it is not retried until the file changes). Startup-only fields
+  (`STARTUP_ONLY_CONFIG_FIELDS`: Discord token, main/analytics DB URLs,
+  activity guild ID, TodoTodo base URL/token, webhook port, Gemini API key)
+  and runtime-locked fields (settings of features disabled at startup such as
+  TodoTodo, meeting log, analytics, GitHub webhook; plus Todo webhook secret
+  when no webhook server is running) keep old values and are reported in
+  `restart_required_fields` (logged as warning; values never logged). Changes
+  to enabled features apply live, except `ReminderDatabase`/`TodoDatabase`
+  retry/reminder attributes and `GeminiClient` model/key are explicitly
+  refreshed by `_apply_runtime_config()`. Adding `RGA_MEETING_LOG_AUTO_SOURCE`
+  while the meeting client exists starts `MeetingLogScheduler`; newly added
+  sources baseline at the reload time and wait for the next cron occurrence.
+  `github.py` ignores pushes with 200 when the notify channel is cleared by a
+  reload. Hot reload itself needs one restart on first deployment.
 - Invalid config exits with a message. Discord **Message Content Intent** and
   **Server Members Intent** must be
   enabled in the Developer Portal (Message Content is needed because the cancel

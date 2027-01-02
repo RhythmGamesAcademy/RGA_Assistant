@@ -345,6 +345,11 @@ class GeminiClient:
         self._api_key = api_key
         self._model = model
 
+    def update_config(self, *, api_key: str, model: str) -> None:
+        """Apply hot-reloaded Gemini credentials/model without logging them."""
+        self._api_key = api_key
+        self._model = model
+
     async def generate_json(
         self, prompt: str, schema: dict[str, Any]
     ) -> dict[str, Any]:
@@ -577,11 +582,15 @@ class MeetingLogScheduler:
         self.database = database
         self.gemini = gemini
         self._started_at: datetime | None = None
+        self._known_sources: set[int] | None = None
         self._last_attempt_at: dict[int, datetime] = {}
         self._last_scheduled_occurrence: dict[int, datetime] = {}
 
     def start(self) -> None:
         self._started_at = datetime.now(timezone.utc)
+        self._known_sources = set(
+            self.config.meeting_log_auto_source_channels
+        )
         self.auto_loop.start()
         logger.info(
             "Meeting log auto scheduler started: sources=%s; "
@@ -608,10 +617,23 @@ class MeetingLogScheduler:
         """Run every due source once and return per-channel statuses."""
         if now is None:
             now = datetime.now(timezone.utc)
+        configured_sources = set(self.config.meeting_log_auto_source_channels)
+        added_sources = (
+            configured_sources - self._known_sources
+            if self._known_sources is not None
+            else set()
+        )
+        self._known_sources = configured_sources
+        for removed_id in list(self._last_scheduled_occurrence):
+            if removed_id not in configured_sources:
+                self._last_scheduled_occurrence.pop(removed_id, None)
+                self._last_attempt_at.pop(removed_id, None)
         results: dict[int, str] = {}
         for channel_id in self.config.meeting_log_auto_source_channels:
             try:
-                results[channel_id] = await self._run_source(channel_id, now)
+                results[channel_id] = await self._run_source(
+                    channel_id, now, added=channel_id in added_sources
+                )
             except Exception:  # keep other sources running
                 logger.exception(
                     "Unexpected error while running meeting log for channel %s",
@@ -627,7 +649,9 @@ class MeetingLogScheduler:
             and now - last_attempt_at < MEETING_LOG_AUTO_RETRY_DELAY
         )
 
-    async def _run_source(self, channel_id: int, now: datetime) -> str:
+    async def _run_source(
+        self, channel_id: int, now: datetime, *, added: bool = False
+    ) -> str:
         if self._is_throttled(channel_id, now):
             return "throttled"
         previous_occurrence = (
@@ -637,8 +661,13 @@ class MeetingLogScheduler:
         if last_occurrence is None:
             # Baseline at scheduler startup: occurrences before startup are not
             # caught up, but one crossed since startup is still due even if the
-            # first tick happens after the scheduled minute.
-            baseline_reference = self._started_at or now
+            # first tick happens after the scheduled minute. A source added by
+            # a later config reload starts from the current occurrence instead
+            # so enabling it does not trigger an immediate post.
+            if added:
+                baseline_reference = now
+            else:
+                baseline_reference = self._started_at or now
             last_occurrence = self.config.meeting_log_cron.previous_occurrence(
                 baseline_reference
             )

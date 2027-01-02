@@ -259,9 +259,9 @@ class GitHubWebhookHandler:
 
         channel_id = self.config.github_notify_channel_id
         if channel_id is None:
-            logger.error("GitHub notify channel is not configured")
+            logger.warning("GitHub notify channel is not configured; ignoring push")
             self._forget_delivery(delivery_id)
-            return web.Response(status=500, text="Notification channel unavailable")
+            return web.Response(status=200, text="ignored")
 
         try:
             channel = await self.client.fetch_channel(channel_id)

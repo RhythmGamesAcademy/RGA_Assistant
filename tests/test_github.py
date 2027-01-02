@@ -354,6 +354,14 @@ class GitHubWebhookHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 500)
         self.channel.send.assert_not_awaited()
 
+    async def test_unset_notify_channel_ignores_push(self) -> None:
+        self.config.github_notify_channel_id = None
+        response = await self.handler.handle_webhook(self._request())
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.text, "ignored")
+        self.client.fetch_channel.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

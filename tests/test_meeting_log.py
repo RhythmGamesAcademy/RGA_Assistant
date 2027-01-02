@@ -317,6 +317,18 @@ class GeminiClientTests(unittest.TestCase):
         with self.assertRaises(GeminiError):
             asyncio.run(client.generate_json("p", MERGE_SCHEMA))
 
+    def test_update_config_applies_new_key_and_model(self) -> None:
+        client, session = make_gemini_client(
+            [FakeResponse(200, self._payload('{"ok": 1}'))],
+            api_key="old-key",
+        )
+        client.update_config(api_key="new-key", model="gemini-new")
+        result = asyncio.run(client.generate_json("p", MERGE_SCHEMA))
+        self.assertEqual(result, {"ok": 1})
+        request = session.requests[0]
+        self.assertIn("/models/gemini-new:generateContent", request["url"])
+        self.assertEqual(request["headers"]["x-goog-api-key"], "new-key")
+
 
 class GenerateMeetingLogTests(unittest.IsolatedAsyncioTestCase):
     def _fake_client(self, extraction, merge):
@@ -500,6 +512,14 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         scheduler, source, post, database, gemini = self._scheduler()
         scheduler._started_at = self.now + timedelta(minutes=1)
         results = await scheduler.run_due(now=self.now + timedelta(minutes=2))
+        self.assertEqual(results, {111: "not_due"})
+        self.assertEqual(gemini.calls, 0)
+
+    async def test_source_added_after_start_waits_for_next_occurrence(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        scheduler._started_at = self.now - timedelta(hours=3)
+        scheduler._known_sources = {999}
+        results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "not_due"})
         self.assertEqual(gemini.calls, 0)
 

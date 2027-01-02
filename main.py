@@ -16,7 +16,12 @@ from analytics import (
     REGULAR_WINDOW_DAYS,
 )
 from analytics_database import AnalyticsDatabase
-from config import Config, load_config
+from config import (
+    Config,
+    ReloadableConfig,
+    SettingsReloader,
+    load_config_with_reloader,
+)
 from database import (
     LectureDatabase,
     MeetingLogDatabase,
@@ -52,6 +57,33 @@ from todotodo import (
 )
 
 JST = timezone(timedelta(hours=9), name="JST")
+CONFIG_RELOAD_POLL_SECONDS = 5.0
+GITHUB_CONFIG_FIELDS = (
+    "github_notify_channel_id",
+    "github_webhook_secret",
+    "github_repos",
+)
+TODO_CONFIG_FIELDS = (
+    "todo_role_ids",
+    "todo_excluded_user_ids",
+    "todo_decide_channels",
+    "todo_remind_channel_id",
+    "todo_remind_time",
+    "todo_webhook_secret",
+)
+MEETING_LOG_CONFIG_FIELDS = (
+    "gemini_model",
+    "meeting_log_role_ids",
+    "meeting_log_window",
+    "meeting_log_auto_source_channels",
+    "meeting_log_auto_post_channel_id",
+    "meeting_log_cron",
+)
+ANALYTICS_CONFIG_FIELDS = (
+    "announce_channel_id",
+    "activity_role_ids",
+    "activity_excluded_channel_ids",
+)
 logger = logging.getLogger("rga_assistant")
 
 
@@ -508,7 +540,12 @@ class RGACommands(app_commands.Group):
 
 
 class RGAAssistant(discord.Client):
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        config_reloader: SettingsReloader | None = None,
+    ) -> None:
         super().__init__(
             intents=discord.Intents(
                 guilds=True,
@@ -518,7 +555,11 @@ class RGAAssistant(discord.Client):
                 reactions=True,
             )
         )
-        self.config = config
+        self.config_reloader = config_reloader
+        if config_reloader is not None:
+            self.config: Config | ReloadableConfig = config_reloader.config
+        else:
+            self.config = config
         self.pool = None
         self.database: ReminderDatabase | None = None
         self.lecture_database: LectureDatabase | None = None
@@ -674,9 +715,107 @@ class RGAAssistant(discord.Client):
             logger.info("Synced %s application commands", len(synced))
         except discord.HTTPException:
             logger.exception("Failed to sync application commands")
+        if self.config_reloader is not None:
+            self.config_reload_loop.start()
+            logger.info(
+                "Config hot reload enabled: watching %s every %ss",
+                self.config_reloader.setting_file,
+                CONFIG_RELOAD_POLL_SECONDS,
+            )
+
+    @tasks.loop(seconds=CONFIG_RELOAD_POLL_SECONDS)
+    async def config_reload_loop(self) -> None:
+        try:
+            self.reload_config_if_changed()
+        except Exception:
+            logger.exception("Unexpected error while reloading .setting")
+
+    def _runtime_locked_config_fields(self) -> tuple[str, ...]:
+        """Fields that the current runtime wiring cannot apply in place."""
+        locked: list[str] = []
+        if self.github_webhook is None:
+            locked.extend(GITHUB_CONFIG_FIELDS)
+        if self.todo_client is None:
+            locked.extend(TODO_CONFIG_FIELDS)
+        elif self._webhook_runner is None:
+            # Without the shared webhook listener the secret is unused, and
+            # changing it together with the startup-only port must not leave an
+            # invalid combination in memory.
+            locked.append("todo_webhook_secret")
+        if self.meeting_client is None or self.meeting_log_database is None:
+            locked.extend(MEETING_LOG_CONFIG_FIELDS)
+        if self.analytics_database is None or self.analytics_tracker is None:
+            locked.extend(ANALYTICS_CONFIG_FIELDS)
+        return tuple(locked)
+
+    def reload_config_if_changed(self) -> bool:
+        if self.config_reloader is None:
+            return False
+        try:
+            result = self.config_reloader.check_and_reload(
+                self._runtime_locked_config_fields()
+            )
+        except ValueError as exc:
+            logger.error(
+                "Failed to reload .setting; keeping current settings: %s", exc
+            )
+            return False
+        except OSError as exc:
+            logger.error(
+                "Failed to read .setting for reload (%s)", type(exc).__name__
+            )
+            return False
+        if result is None:
+            return False
+
+        self.config_reloader.apply(result.config)
+        self._apply_runtime_config()
+        if result.changed_fields:
+            logger.info(
+                "Reloaded .setting: changed=%s",
+                ",".join(result.changed_fields),
+            )
+        if result.restart_required_fields:
+            logger.warning(
+                "Some .setting changes require a service restart: %s",
+                ",".join(sorted(result.restart_required_fields)),
+            )
+        return bool(result.changed_fields)
+
+    def _apply_runtime_config(self) -> None:
+        if self.database is not None:
+            self.database.reminder_after = self.config.reminder_after
+            self.database.targets = tuple(self.config.reminder_targets)
+            self.database.retry_base_seconds = self.config.retry_base_seconds
+            self.database.retry_max_seconds = self.config.retry_max_seconds
+            self.database.retry_max_attempts = self.config.retry_max_attempts
+        if self.todo_database is not None:
+            self.todo_database.retry_base_seconds = self.config.retry_base_seconds
+            self.todo_database.retry_max_seconds = self.config.retry_max_seconds
+            self.todo_database.retry_max_attempts = self.config.retry_max_attempts
+        if self.meeting_client is not None:
+            self.meeting_client.update_config(
+                api_key=self.config.gemini_api_key or "",
+                model=self.config.gemini_model,
+            )
+        if (
+            self.meeting_log_scheduler is None
+            and self.meeting_log_database is not None
+            and self.meeting_client is not None
+            and self.config.meeting_log_auto_source_channels
+        ):
+            self.meeting_log_scheduler = MeetingLogScheduler(
+                self,
+                self.config,
+                self.meeting_log_database,
+                self.meeting_client,
+            )
+            self.meeting_log_scheduler.start()
 
     async def close(self) -> None:
         logger.info("Shutting down RGA Assistant")
+        if self.config_reload_loop.is_running():
+            self.config_reload_loop.cancel()
         if self._webhook_runner is not None:
             await self._webhook_runner.cleanup()
             self._webhook_runner = None
@@ -973,7 +1112,8 @@ class RGAAssistant(discord.Client):
         state = build_channel_state(await self._collect_channel_state_messages(
             message.channel
         ))
-        assert self.jev_session is not None
+        if self.jev_session is None:
+            self.jev_session = aiohttp.ClientSession()
         try:
             assessment = await evaluate_application_status(
                 self.jev_session,
@@ -1381,11 +1521,11 @@ def main() -> None:
     # before ``client.run`` creates the event loop.
     ensure_compatible_event_loop_policy()
     try:
-        config = load_config()
+        config, reloader = load_config_with_reloader()
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    client = RGAAssistant(config)
+    client = RGAAssistant(config, config_reloader=reloader)
     try:
         client.run(config.discord_token, log_handler=None)
     except discord.PrivilegedIntentsRequired:
