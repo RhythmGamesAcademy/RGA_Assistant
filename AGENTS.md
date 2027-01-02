@@ -339,9 +339,10 @@ fail if run from another directory.
   newest collected message time); `psycopg.Error` on record is only logged.
   Concurrency is serialized per channel with a module-level
   `_CHANNEL_LOCKS: dict[int, asyncio.Lock]` (process-memory only, no DB
-  marker). The Gemini client retries 5xx/network errors 3× with 1s/2s backoff
-  and 60s timeout; 4xx fails immediately; URLs and the API key are never
-  logged — only statuses or exception class names. `meeting_logs` rows are NOT
+  marker). The Gemini client retries 5xx, 429 and network errors 5× with
+  2s/4s/8s/16s backoff (capped at 30s) and 60s timeout; other 4xx fails
+  immediately; URLs and the API key are never logged — only statuses or
+  exception class names. `meeting_logs` rows are NOT
   purged by `tools.purge` and are not part of `tools.migrate_sqlite`.
 - Activity analytics (Phase 7, `analytics.py` / `analytics_database.py`):
   analytics uses its own `AsyncConnectionPool` on `RGA_ANALYTICS_DATABASE_URL`

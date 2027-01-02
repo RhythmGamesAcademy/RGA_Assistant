@@ -334,9 +334,11 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 # 生成に時間がかかるため Todo より長いタイムアウトを使用する。
 GEMINI_TIMEOUT_SECONDS = 60.0
-GEMINI_RETRY_ATTEMPTS = 3
-GEMINI_RETRY_BASE_SECONDS = 1.0
-GEMINI_RETRY_MAX_SECONDS = 8.0
+# 503 (overloaded) can last longer than a few seconds, so retry with
+# exponential backoff (2s, 4s, 8s, 16s) before giving up.
+GEMINI_RETRY_ATTEMPTS = 5
+GEMINI_RETRY_BASE_SECONDS = 2.0
+GEMINI_RETRY_MAX_SECONDS = 30.0
 
 
 class GeminiClient:
@@ -385,7 +387,7 @@ class GeminiClient:
                     text = await response.text()
                     if 200 <= response.status < 300:
                         return self._extract_text(text)
-                    if response.status < 500:
+                    if response.status != 429 and response.status < 500:
                         raise GeminiError(
                             f"Gemini API returned HTTP {response.status}."
                         )
@@ -402,10 +404,12 @@ class GeminiClient:
                     GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
                 )
                 logger.warning(
-                    "Gemini API request failed (attempt %s/%s); retrying in %.1fs",
+                    "Gemini API request failed (attempt %s/%s); "
+                    "retrying in %.1fs: %s",
                     attempt,
                     GEMINI_RETRY_ATTEMPTS,
                     delay,
+                    last_error,
                 )
                 await asyncio.sleep(delay)
         assert last_error is not None

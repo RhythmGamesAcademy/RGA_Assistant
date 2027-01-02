@@ -284,6 +284,28 @@ class GeminiClientTests(unittest.TestCase):
         result = asyncio.run(client.generate_json("p", MERGE_SCHEMA))
         self.assertEqual(result, {"ok": 1})
 
+    def test_retries_503_up_to_five_attempts(self) -> None:
+        client, session = make_gemini_client(
+            [
+                FakeResponse(503),
+                FakeResponse(503),
+                FakeResponse(503),
+                FakeResponse(503),
+                FakeResponse(200, self._payload('{"ok": 1}')),
+            ]
+        )
+        result = asyncio.run(client.generate_json("p", MERGE_SCHEMA))
+        self.assertEqual(result, {"ok": 1})
+        self.assertEqual(len(session.requests), 5)
+
+    def test_retries_429_then_succeeds(self) -> None:
+        client, session = make_gemini_client(
+            [FakeResponse(429), FakeResponse(200, self._payload('{"ok": 1}'))]
+        )
+        result = asyncio.run(client.generate_json("p", MERGE_SCHEMA))
+        self.assertEqual(result, {"ok": 1})
+        self.assertEqual(len(session.requests), 2)
+
     def test_4xx_fails_immediately(self) -> None:
         client, session = make_gemini_client([FakeResponse(403)])
         with self.assertRaises(GeminiError):
