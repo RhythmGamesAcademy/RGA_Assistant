@@ -214,7 +214,7 @@ MEETING_LOG_ENV_VARS = (
     "RGA_MEETING_LOG_WINDOW_HOURS",
     "RGA_MEETING_LOG_AUTO_SOURCE",
     "RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID",
-    "RGA_MEETING_LOG_INTERVAL_HOURS",
+    "RGA_MEETING_LOG_AUTO_CRON",
 )
 
 
@@ -309,20 +309,30 @@ class MeetingLogLoadConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self._load(RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID=value)
 
-    def test_meeting_log_interval_defaults_to_72_hours(self) -> None:
-        self.assertEqual(self._load().meeting_log_interval, timedelta(hours=72))
-
-    def test_meeting_log_interval_custom_hours(self) -> None:
+    def test_meeting_log_cron_defaults_to_every_three_days_at_19(self) -> None:
         self.assertEqual(
-            self._load(RGA_MEETING_LOG_INTERVAL_HOURS="48").meeting_log_interval,
-            timedelta(hours=48),
+            self._load().meeting_log_cron.expression, "0 19 */3 * *"
         )
 
-    def test_meeting_log_interval_rejects_invalid_values(self) -> None:
-        for value in ("", "abc", "0", "-1", "1.5"):
+    def test_meeting_log_cron_custom_expression(self) -> None:
+        config = self._load(RGA_MEETING_LOG_AUTO_CRON="30 8 * * 1")
+        self.assertEqual(config.meeting_log_cron.expression, "30 8 * * 1")
+
+    def test_meeting_log_cron_rejects_invalid_values(self) -> None:
+        for value in (
+            "",
+            "abc",
+            "* * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * * 13 *",
+            "* * * * 8",
+            "0 19 31 2 *",
+        ):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
-                    self._load(RGA_MEETING_LOG_INTERVAL_HOURS=value)
+                    self._load(RGA_MEETING_LOG_AUTO_CRON=value)
 
 
 ANALYTICS_ENV_VARS = (

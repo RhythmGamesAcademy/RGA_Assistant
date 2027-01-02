@@ -61,20 +61,6 @@ def compute_since(
     return latest["covered_until"]
 
 
-def is_auto_due(
-    latest: dict[str, Any] | None,
-    now: datetime,
-    interval: timedelta,
-) -> bool:
-    """Return True when the periodic run is due for a source channel.
-
-    With no previous log the first run happens on the first scheduler
-    tick; afterwards each run is due ``interval`` after the previous
-    log's ``created_at``.
-    """
-    return latest is None or now - latest["created_at"] >= interval
-
-
 def collectable_entries(
     entries: Iterable[tuple[datetime, bool, str, str]],
 ) -> list[tuple[datetime, str, str]]:
@@ -568,15 +554,15 @@ def _channel_guild_id(channel: Any) -> int | None:
 class MeetingLogScheduler:
     """Periodically creates meeting logs for the configured sources.
 
-    Each source in RGA_MEETING_LOG_AUTO_SOURCE is processed once
-    RGA_MEETING_LOG_INTERVAL_HOURS has passed since its latest
-    stored log (immediately on the first tick when there is none).
-    Results are posted to RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID;
-    when that is unset the run is an error (logged, nothing posted)
-    rather than silently posting to the source channel. Failed or
-    empty runs are retried no sooner than
-    MEETING_LOG_AUTO_RETRY_DELAY later so a broken channel or API
-    does not produce a request every tick.
+    Each source in RGA_MEETING_LOG_AUTO_SOURCE is processed at the times
+    matching RGA_MEETING_LOG_AUTO_CRON (5-field cron in JST). Occurrences
+    before scheduler startup are not caught up; the first scheduled time
+    after startup triggers the run. Results are posted to
+    RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID; when that is unset the run is an
+    error (logged, nothing posted) rather than silently posting to the
+    source channel. Failed or empty runs are retried no sooner than
+    MEETING_LOG_AUTO_RETRY_DELAY later so a broken channel or API does not
+    produce a request every tick.
     """
 
     def __init__(
@@ -590,16 +576,19 @@ class MeetingLogScheduler:
         self.config = config
         self.database = database
         self.gemini = gemini
+        self._started_at: datetime | None = None
         self._last_attempt_at: dict[int, datetime] = {}
+        self._last_scheduled_occurrence: dict[int, datetime] = {}
 
     def start(self) -> None:
+        self._started_at = datetime.now(timezone.utc)
         self.auto_loop.start()
         logger.info(
             "Meeting log auto scheduler started: sources=%s; "
-            "post_channel=%s; interval_hours=%s",
+            "post_channel=%s; cron=%s",
             self.config.meeting_log_auto_source_channels,
             self.config.meeting_log_auto_post_channel_id,
-            int(self.config.meeting_log_interval.total_seconds() // 3600),
+            self.config.meeting_log_cron.expression,
         )
 
     @tasks.loop(seconds=MEETING_LOG_TICK_SECONDS)
@@ -641,6 +630,21 @@ class MeetingLogScheduler:
     async def _run_source(self, channel_id: int, now: datetime) -> str:
         if self._is_throttled(channel_id, now):
             return "throttled"
+        previous_occurrence = (
+            self.config.meeting_log_cron.previous_occurrence(now)
+        )
+        last_occurrence = self._last_scheduled_occurrence.get(channel_id)
+        if last_occurrence is None:
+            # Baseline at scheduler startup: occurrences before startup are not
+            # caught up, but one crossed since startup is still due even if the
+            # first tick happens after the scheduled minute.
+            baseline_reference = self._started_at or now
+            last_occurrence = self.config.meeting_log_cron.previous_occurrence(
+                baseline_reference
+            )
+            self._last_scheduled_occurrence[channel_id] = last_occurrence
+        if previous_occurrence <= last_occurrence:
+            return "not_due"
         post_channel_id = self.config.meeting_log_auto_post_channel_id
         if post_channel_id is None:
             self._last_attempt_at[channel_id] = now
@@ -673,10 +677,6 @@ class MeetingLogScheduler:
                 )
                 self._last_attempt_at[channel_id] = now
                 return "lookup_failed"
-            if not is_auto_due(
-                latest, now, self.config.meeting_log_interval
-            ):
-                return "not_due"
             self._last_attempt_at[channel_id] = now
             post_channel = await self._resolve_channel(post_channel_id)
             if post_channel is None:
@@ -698,6 +698,9 @@ class MeetingLogScheduler:
                 show_previous_link=False,
             )
             if status == "posted":
+                self._last_scheduled_occurrence[channel_id] = (
+                    previous_occurrence
+                )
                 self._last_attempt_at.pop(channel_id, None)
             return status
 

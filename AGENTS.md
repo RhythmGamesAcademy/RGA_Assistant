@@ -168,7 +168,8 @@ fail if run from another directory.
   `RGA_MEETING_LOG_AUTO_SOURCE` (comma-separated source channel IDs;
   empty = no periodic runs), `RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID`
   (single post channel; unset with sources set = periodic runs log an
-  error and post nothing), `RGA_MEETING_LOG_INTERVAL_HOURS` (default 72).
+  error and post nothing), `RGA_MEETING_LOG_AUTO_CRON` (5-field cron in
+  JST, default `0 19 */3 * *` = every 3 days at 19:00).
 - Activity analytics (Phase 7): enabled only when `RGA_ANALYTICS_DATABASE_URL`
   (in `.env`, separate analytics PostgreSQL/Neon DB — never the bot's main DB)
   **and** `RGA_ACTIVITY_GUILD_ID` (`.setting`) are both set; URL without guild
@@ -317,9 +318,13 @@ fail if run from another directory.
   (`now - window` when there is no log or the latest log is older than the
   window, `latest.covered_until` otherwise). Periodic runs
   (`MeetingLogScheduler`, started from `main.py` only when the Gemini key
-  is set and auto sources are configured) are due per source when its
-  latest log's `created_at + meeting_log_interval` has passed (no log =
-  due on the first tick); they collect from the source channel and post
+  is set and auto sources are configured) run at times matching
+  `config.meeting_log_cron` (5-field cron via `cron_schedule.CronSchedule`,
+  JST; default `0 19 */3 * *`). The first tick baselines each source to the
+  previous occurrence, so occurrences before startup are not caught up and
+  the first run is the next cron time; successful runs advance the handled
+  occurrence, and failed/empty runs stay due for retry. They collect from
+  the source channel and post
   to `meeting_log_auto_post_channel_id` (unset = logged error, no
   fallback post), while `record(...)` stays keyed to the source channel
   and the previous-log jump link points at the post channel. Failed or

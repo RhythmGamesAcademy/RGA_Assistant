@@ -8,6 +8,7 @@ from embeds import MAX_DESCRIPTION
 from unittest.mock import patch
 
 import meeting_log
+from cron_schedule import DEFAULT_MEETING_LOG_CRON, CronSchedule
 from meeting_log import (
     CHUNK_TARGET_CHARS,
     MERGE_SCHEMA,
@@ -24,7 +25,6 @@ from meeting_log import (
     format_messages,
     generate_meeting_log,
     has_meeting_log_permission,
-    is_auto_due,
     is_empty_extraction,
     parse_gemini_response,
     split_into_chunks,
@@ -359,22 +359,6 @@ class GenerateMeetingLogTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-class AutoDueTests(unittest.TestCase):
-    def test_no_log_is_due(self) -> None:
-        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
-        self.assertTrue(is_auto_due(None, now, timedelta(hours=72)))
-
-    def test_recent_log_is_not_due(self) -> None:
-        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
-        latest = {"created_at": now - timedelta(hours=1)}
-        self.assertFalse(is_auto_due(latest, now, timedelta(hours=72)))
-
-    def test_log_at_interval_is_due(self) -> None:
-        now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
-        latest = {"created_at": now - timedelta(hours=72)}
-        self.assertTrue(is_auto_due(latest, now, timedelta(hours=72)))
-
-
 class FakeSourceChannel:
     def __init__(self, channel_id, guild_id, messages):
         self.id = channel_id
@@ -451,7 +435,7 @@ class FakeAutoClient:
 def make_auto_config(**overrides):
     values = dict(
         meeting_log_window=timedelta(hours=72),
-        meeting_log_interval=timedelta(hours=72),
+        meeting_log_cron=CronSchedule.parse(DEFAULT_MEETING_LOG_CRON),
         meeting_log_auto_source_channels=(111,),
         meeting_log_auto_post_channel_id=222,
     )
@@ -462,7 +446,16 @@ def make_auto_config(**overrides):
 class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         meeting_log._CHANNEL_LOCKS.clear()
-        self.now = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+        # 2026-10-28 19:00:05 JST (day 28 matches */3 in the default cron).
+        self.now = datetime(
+            2026, 10, 28, 10, 0, 5, tzinfo=timezone.utc
+        )
+
+    async def _prime(self, scheduler) -> None:
+        results = await scheduler.run_due(
+            now=self.now - timedelta(minutes=1)
+        )
+        self.assertEqual(results, {111: "not_due"})
 
     def _message(self, content="真面目な話です"):
         return SimpleNamespace(
@@ -486,8 +479,33 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         )
         return scheduler, source, post, database, gemini
 
+    async def test_first_tick_sets_baseline_and_waits_for_next_occurrence(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        results = await scheduler.run_due(
+            now=self.now - timedelta(hours=1)
+        )
+        self.assertEqual(results, {111: "not_due"})
+        self.assertEqual(gemini.calls, 0)
+        self.assertEqual(source.history_calls, 0)
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "posted"})
+
+    async def test_startup_before_schedule_runs_when_first_tick_crosses_it(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        scheduler._started_at = self.now - timedelta(minutes=1)
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "posted"})
+
+    async def test_startup_after_schedule_does_not_catch_up_old_occurrence(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        scheduler._started_at = self.now + timedelta(minutes=1)
+        results = await scheduler.run_due(now=self.now + timedelta(minutes=2))
+        self.assertEqual(results, {111: "not_due"})
+        self.assertEqual(gemini.calls, 0)
+
     async def test_posts_to_configured_channel_and_records_source(self) -> None:
         scheduler, source, post, database, gemini = self._scheduler()
+        await self._prime(scheduler)
         results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "posted"})
         self.assertEqual(gemini.calls, 1)
@@ -500,7 +518,17 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(covered_until, self.now - timedelta(hours=1))
         self.assertEqual(json.loads(summary)["decisions"], ["案を採用"])
 
-    async def test_not_due_when_latest_log_is_recent(self) -> None:
+    async def test_not_due_again_until_next_cron_occurrence(self) -> None:
+        scheduler, source, post, database, gemini = self._scheduler()
+        await self._prime(scheduler)
+        results = await scheduler.run_due(now=self.now)
+        self.assertEqual(results, {111: "posted"})
+        results = await scheduler.run_due(now=self.now + timedelta(hours=1))
+        self.assertEqual(results, {111: "not_due"})
+        self.assertEqual(gemini.calls, 1)
+        self.assertEqual(source.history_calls, 1)
+
+    async def test_runs_at_scheduled_time_even_with_recent_log(self) -> None:
         latest = {
             "created_at": self.now - timedelta(hours=1),
             "covered_until": self.now - timedelta(hours=2),
@@ -508,16 +536,16 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
             "message_id": 555,
         }
         scheduler, source, post, database, gemini = self._scheduler(latest=latest)
+        await self._prime(scheduler)
         results = await scheduler.run_due(now=self.now)
-        self.assertEqual(results, {111: "not_due"})
-        self.assertEqual(gemini.calls, 0)
-        self.assertEqual(post.sent, [])
-        self.assertEqual(source.history_calls, 0)
+        self.assertEqual(results, {111: "posted"})
+        self.assertEqual(gemini.calls, 1)
 
     async def test_post_channel_unset_is_error_and_throttled(self) -> None:
         scheduler, source, post, database, gemini = self._scheduler(
             config=make_auto_config(meeting_log_auto_post_channel_id=None)
         )
+        await self._prime(scheduler)
         with self.assertLogs("rga_assistant", level="ERROR") as logs:
             results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "post_channel_unset"})
@@ -531,6 +559,7 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_messages_is_throttled_until_retry_delay(self) -> None:
         scheduler, source, post, database, gemini = self._scheduler(messages=[])
+        await self._prime(scheduler)
         results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "no_messages"})
         self.assertEqual(post.sent, [])
@@ -560,6 +589,7 @@ class MeetingLogSchedulerTests(unittest.IsolatedAsyncioTestCase):
         scheduler, source, post, database, gemini = self._scheduler(
             latest=latest, gemini=gemini
         )
+        await self._prime(scheduler)
         results = await scheduler.run_due(now=self.now)
         self.assertEqual(results, {111: "posted"})
         description = post.sent[0].description or ""

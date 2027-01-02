@@ -1,9 +1,11 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import time, timedelta
 
 from dotenv import load_dotenv
+
+from cron_schedule import CronSchedule, DEFAULT_MEETING_LOG_CRON
 
 
 ENV_FILE = ".env"
@@ -292,7 +294,9 @@ class Config:
     meeting_log_role_ids: tuple[int, ...]
     meeting_log_auto_source_channels: tuple[int, ...] = ()
     meeting_log_auto_post_channel_id: int | None = None
-    meeting_log_interval: timedelta = timedelta(hours=72)
+    meeting_log_cron: CronSchedule = field(
+        default_factory=lambda: CronSchedule.parse(DEFAULT_MEETING_LOG_CRON)
+    )
     meeting_log_window: timedelta = timedelta(hours=72)
     analytics_database_url: str | None = None
     activity_guild_id: int | None = None
@@ -535,11 +539,10 @@ def load_config() -> Config:
         os.getenv("RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID", ""),
         "RGA_MEETING_LOG_AUTO_POST_CHANNEL_ID",
     )
-    meeting_log_interval_hours = parse_positive_int(
-        os.getenv("RGA_MEETING_LOG_INTERVAL_HOURS", "72").strip(),
-        "RGA_MEETING_LOG_INTERVAL_HOURS",
+    meeting_log_cron = CronSchedule.parse(
+        os.getenv("RGA_MEETING_LOG_AUTO_CRON", DEFAULT_MEETING_LOG_CRON).strip(),
+        "RGA_MEETING_LOG_AUTO_CRON",
     )
-    meeting_log_interval = timedelta(hours=meeting_log_interval_hours)
     analytics_database_url = (
         os.getenv("RGA_ANALYTICS_DATABASE_URL", "").strip() or None
     )
@@ -605,7 +608,7 @@ def load_config() -> Config:
         meeting_log_role_ids=meeting_log_role_ids,
         meeting_log_auto_source_channels=meeting_log_auto_source_channels,
         meeting_log_auto_post_channel_id=meeting_log_auto_post_channel_id,
-        meeting_log_interval=meeting_log_interval,
+        meeting_log_cron=meeting_log_cron,
         meeting_log_window=meeting_log_window,
         analytics_database_url=analytics_database_url,
         activity_guild_id=activity_guild_id,

@@ -723,12 +723,12 @@ class RGAAssistant(discord.Client):
         )
         logger.info(
             "Meeting log feature: %s; roles=%s; auto sources=%s; "
-            "auto post channel=%s; auto interval=%s hours",
+            "auto post channel=%s; auto cron=%s",
             "enabled" if self.meeting_client is not None else "disabled",
             self.config.meeting_log_role_ids,
             self.config.meeting_log_auto_source_channels,
             self.config.meeting_log_auto_post_channel_id,
-            int(self.config.meeting_log_interval.total_seconds() // 3600),
+            self.config.meeting_log_cron.expression,
         )
         logger.info(
             "Activity analytics feature: %s; guild=%s; announce channel=%s; "
